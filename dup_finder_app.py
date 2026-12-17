@@ -378,6 +378,7 @@ class DupFinderApp:
         self.excluded_exts_var = tk.StringVar(value="")
         self.use_trash_var = tk.BooleanVar(value=True)     # 휴지통으로 보내기
         self._closing = False                              # 작업 정리 후 종료 대기
+        self._resume_id = None                             # 이어하기 중인 검사 ID
         self.status_var = tk.StringVar(value="대기 중")
         self.delete_only_var = tk.BooleanVar(value=False)
 
@@ -2267,6 +2268,8 @@ class DupFinderApp:
     def _on_task_message(self, tag: str, payload) -> None:
         if tag == "progress":
             self._render_progress(payload)
+        elif tag == "log":
+            self._log(str(payload))
 
     def _render_progress(self, p: core.Progress) -> None:
         elapsed = time.perf_counter() - self._task_start
@@ -2310,6 +2313,8 @@ class DupFinderApp:
                 label = "삭제 전 검증"
             elif p.phase == "delete":
                 label = "파일 삭제"
+            elif p.phase == "verify_delete":
+                label = "검증 후 삭제"
             self._set_progress_value(pct)
             self._set_loading_progress(pct)
             self.status_var.set(
@@ -2394,6 +2399,7 @@ class DupFinderApp:
         except (OSError, ValueError, KeyError) as exc:
             messagebox.showwarning("이어하기", f"기존 폴더를 확인하세요. {exc}", parent=self.root)
             return
+        self._resume_id = job.get("id")
         self._set_folder(job["roots"][0])
         self.compare_dirs = job["roots"][1:]
         self._combined.set(job["combined"])
@@ -2403,6 +2409,8 @@ class DupFinderApp:
         self.on_find()
 
     def on_find(self) -> None:
+        # 이어하기로 시작했으면 같은 ID를 써서 그 기록을 이어 쓰고 끝나면 지운다.
+        resume_id, self._resume_id = self._resume_id, None
         root_dir = self._require_dir()
         if root_dir is None:
             return
@@ -2429,7 +2437,8 @@ class DupFinderApp:
         # tk 변수는 반드시 메인 스레드에서 읽어 값만 워커로 넘긴다.
         excluded = core.parse_excluded_exts(self.excluded_exts_var.get())
         job = dict(roots=roots, combined=combined, protect=self._protect.get(),
-                   excluded=self.excluded_exts_var.get(), id=os.urandom(12).hex())
+                   excluded=self.excluded_exts_var.get(),
+                   id=resume_id or os.urandom(12).hex())
         try:
             guard = state.Protection(root_dir) if job["protect"] else None
         except OSError as exc:
@@ -2491,8 +2500,13 @@ class DupFinderApp:
 
         def worker(q, cancel):
             report = lambda p: q.put(("progress", p))  # noqa: E731
-            job["identities"] = state.root_ids(roots)
-            state.checkpoint(job)
+            try:
+                job["identities"] = state.root_ids(roots)
+                state.checkpoint(job)
+            except (OSError, ValueError) as exc:
+                # 이어하기 정보만 못 남길 뿐 검사는 할 수 있다.
+                q.put(("log", "[참고] 이어하기 정보를 저장하지 못했습니다. "
+                              f"검사는 계속합니다: {exc}"))
             cache = state.Cache(roots)
             try:
                 options = dict(excluded_exts=excluded, cancel=cancel, report=report, cache=cache)
@@ -2503,8 +2517,8 @@ class DupFinderApp:
                 result.locked = self._guard.apply(result.plan) if self._guard else set()
             finally:
                 cache.close()
-            if not result.cancelled and state.pending() == job:
-                state.SESSION.unlink(missing_ok=True)
+            if not result.cancelled:
+                state.finish(job["id"])
             return result
 
         self._start_task("중복 찾기", worker,
