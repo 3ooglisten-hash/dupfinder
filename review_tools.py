@@ -192,3 +192,53 @@ def dashboard(app):
         ttk.Progressbar(row,value=amount,maximum=max(1,total)).pack(side="left",fill="x",expand=True)
         ttk.Label(row,text=f"  {amount/max(1,total):.1%}").pack(side="right")
     ttk.Label(win,text="전체 결과 기준 · 같은 그룹이 여러 드라이브에 표시될 수 있습니다. 격리 이동은 공간을 확보하지 않습니다.").pack(padx=18,pady=12)
+
+
+def quarantine_restore(app, log_dir=None):
+    """격리한 파일을 골라 원래 자리로 되돌리는 창."""
+    if app._busy:
+        return None
+    win, box, bar = choose(app.root, "격리 파일 복원 · 원래 자리에 같은 이름의 파일이 있으면 건너뜁니다")
+    box.configure(selectmode="extended")
+    entries = []
+
+    def refresh():
+        entries[:] = features.quarantined(log_dir)
+        box.delete(0, "end")
+        for e in entries:
+            box.insert("end", f"{e.when[:16].replace('T', ' ')}   "
+                       f"{core.human_size(e.size)}   {e.original}")
+        if not entries:
+            box.insert("end", "격리 폴더에 남아 있는 파일이 없습니다.")
+
+    def run():
+        picked = [entries[i] for i in box.curselection() if i < len(entries)]
+        if not picked:
+            return
+        if not messagebox.askyesno(
+                "격리 파일 복원",
+                f"{len(picked):,}개 파일을 원래 자리로 되돌릴까요?\n"
+                "원래 자리에 같은 이름의 파일이 있으면 덮어쓰지 않고 건너뜁니다.",
+                parent=win):
+            return
+        try:
+            done, failed = features.restore_quarantined(picked, log_dir)
+        except OSError as exc:
+            messagebox.showwarning("격리 파일 복원", f"복원 기록을 만들 수 없습니다.\n{exc}",
+                                   parent=win)
+            return
+        app._log(f"격리 복원: 성공 {len(done):,}개, 실패 {len(failed):,}개")
+        for entry, reason in failed[:20]:
+            app._log(f"  [복원 실패] {entry.original} - {reason}")
+        refresh()
+        text = f"성공 {len(done):,}개 / 실패 {len(failed):,}개"
+        if failed:
+            text += "\n\n" + "\n".join(f"{e.original}\n  → {r}" for e, r in failed[:5])
+        messagebox.showinfo("격리 파일 복원", text, parent=win)
+
+    refresh()
+    ttk.Button(bar, text="모두 선택",
+               command=lambda: entries and box.selection_set(0, "end")).pack(side="left")
+    ttk.Button(bar, text="선택 복원", command=run).pack(side="right")
+    win.restore_run = run          # 테스트용
+    return win
