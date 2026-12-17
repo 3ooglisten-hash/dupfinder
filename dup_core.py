@@ -42,6 +42,8 @@ import stat
 import sys
 import tempfile
 import threading
+import monitoring
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import time
 from dataclasses import dataclass, field
@@ -466,10 +468,18 @@ def _is_link(path: str) -> bool:
         return False
 
 
+def excluded_path(path, folders):
+    if not folders:
+        return False
+    key = os.path.normcase(os.path.abspath(path))
+    return any(key == base or key.startswith(base.rstrip(os.sep) + os.sep)
+               for base in (os.path.normcase(os.path.abspath(f)) for f in folders))
+
+
 def _walk_no_links(root_dir: str, onerror: Callable[[OSError], None],
                    on_link: Optional[Callable[[str], None]] = None,
                    rules: Optional[ProtectionRules] = None,
-                   on_protected: Optional[Callable[[str], None]] = None):
+                   on_protected: Optional[Callable[[str], None]] = None, excluded_dirs=()):
     """os.walk(topdown) 와 같지만 하위 정션/심볼릭 링크 폴더로 내려가지 않는다.
 
     Windows의 os.walk는 정션을 따라간다(정션은 islink가 False). 그러면
@@ -478,11 +488,15 @@ def _walk_no_links(root_dir: str, onerror: Callable[[OSError], None],
     링크 폴더도 포함한다(빈 폴더 판정에서 "남아 있는 하위 폴더"로 셈).
     rules를 주면 보호 폴더(.git, Program Files 등)에도 내려가지 않는다.
     """
+    if excluded_path(root_dir, excluded_dirs):
+        return
     for dirpath, dirnames, filenames in os.walk(root_dir, onerror=onerror):
         all_dirs = list(dirnames)
         kept = []
         for d in dirnames:
             full = os.path.join(dirpath, d)
+            if excluded_path(full, excluded_dirs):
+                continue
             if _is_link(full):
                 if on_link is not None:
                     on_link(full)
@@ -495,7 +509,7 @@ def _walk_no_links(root_dir: str, onerror: Callable[[OSError], None],
         yield dirpath, all_dirs, filenames
 
 
-def scan_files(root_dir: str, *, excluded_exts: Iterable[str] = (),
+def scan_files(root_dir: str, *, excluded_dirs=(), excluded_exts: Iterable[str] = (),
                skip_empty: bool = True, cancel: Optional[CancelToken] = None,
                report: ProgressCb = None,
                seen_identity: Optional[Set[Tuple[int, int]]] = None,
@@ -534,7 +548,7 @@ def scan_files(root_dir: str, *, excluded_exts: Iterable[str] = (),
         skipped_protected += 1
 
     for dirpath, _dirs, filenames in _walk_no_links(
-            root_dir, on_walk_error, on_link, rules, on_protected):
+            root_dir, on_walk_error, on_link, rules, on_protected, excluded_dirs):
         if cancel is not None and cancel.cancelled:
             cancelled = True
             break
@@ -611,12 +625,15 @@ def partial_digest(path: str, size: Optional[int] = None,
         return h.hexdigest(), True
     with open(path, "rb") as f:
         head = f.read(min(CHUNK_SIZE, size))
+        monitoring.add(path, len(head))
         h.update(head)
         covered = len(head)
         if size > covered:
             start = max(size - CHUNK_SIZE, covered)
             f.seek(start)
-            h.update(f.read())
+            tail = f.read(CHUNK_SIZE)
+            monitoring.add(path, len(tail))
+            h.update(tail)
             return h.hexdigest(), start == covered
     return h.hexdigest(), True
 
@@ -630,6 +647,7 @@ def full_digest(path: str, algo: str = DEFAULT_HASH_ALGO, cancel=None) -> str:
             chunk = f.read(CHUNK_SIZE)
             if not chunk:
                 break
+            monitoring.add(path, len(chunk))
             h.update(chunk)
     return h.hexdigest()
 
@@ -768,7 +786,7 @@ def plan_deletion(clusters: Sequence[Cluster]) -> List[PlanItem]:
     return plan
 
 
-def find_duplicates(root_dir: str, *, cache=None, excluded_exts: Iterable[str] = (),
+def find_duplicates(root_dir: str, *, excluded_dirs=(), cache=None, excluded_exts: Iterable[str] = (),
                     skip_empty: bool = True,
                     cancel: Optional[CancelToken] = None,
                     report: ProgressCb = None,
@@ -778,7 +796,7 @@ def find_duplicates(root_dir: str, *, cache=None, excluded_exts: Iterable[str] =
     t0 = time.perf_counter()
     scan = scan_files(root_dir, excluded_exts=excluded_exts,
                       skip_empty=skip_empty, cancel=cancel, report=report,
-                      rules=rules)
+                      rules=rules, excluded_dirs=excluded_dirs)
     t1 = time.perf_counter()
 
     groups = group_by_size(scan.entries)
@@ -939,7 +957,7 @@ def plan_keep_first(clusters: Sequence[Cluster], *, include_local=False) -> List
     return plan
 
 
-def _scan_roots(roots: Sequence[str], *, excluded_exts: Iterable[str],
+def _scan_roots(roots: Sequence[str], *, excluded_dirs=(), excluded_exts: Iterable[str],
                 skip_empty: bool, cancel: Optional[CancelToken],
                 report: ProgressCb,
                 rules: Optional[ProtectionRules] = None) -> ScanResult:
@@ -959,7 +977,7 @@ def _scan_roots(roots: Sequence[str], *, excluded_exts: Iterable[str],
                 report(Progress(p.phase, p.done + base, p.total, p.message))
         sc = scan_files(root, excluded_exts=excluded_exts,
                         skip_empty=skip_empty, cancel=cancel,
-                        report=shifted, seen_identity=seen, rules=rules)
+                        report=shifted, seen_identity=seen, rules=rules, excluded_dirs=excluded_dirs)
         for entry in sc.entries:
             entry.side = index
         scans.append(sc)
@@ -1000,6 +1018,30 @@ def _parallel_scan(roots, *, report, cache=None, **options):
             unique.append(entry)
         result.entries = unique
     return _merge_scans(scans)
+
+
+def bounded_read(pool, read, batch, limit, cancel):
+    pending = deque()
+    records = []
+    try:
+        for item in batch:
+            if cancel and cancel.cancelled:
+                break
+            if len(pending) >= limit:
+                record = pending.popleft().result()
+                if record:
+                    records.append(record)
+            if cancel and cancel.cancelled:
+                break
+            pending.append(pool.submit(read, item))
+        while pending and not (cancel and cancel.cancelled):
+            record = pending.popleft().result()
+            if record:
+                records.append(record)
+        return records
+    finally:
+        for task in pending:
+            task.cancel()
 
 
 def _parallel_clusters(groups, *, cancel, report, algo, cache=None):
@@ -1070,8 +1112,8 @@ def _parallel_clusters(groups, *, cancel, report, algo, cache=None):
                         records.append(record)
                 return records
             with ThreadPoolExecutor(max_workers=min(lanes, len(batch))) as lane_pool:
-                results = lane_pool.map(lambda item: one(index, len(batch), *item), batch)
-                return [record for record in results if record]
+                return bounded_read(lane_pool, lambda item: one(index, len(batch), *item),
+                                    batch, lanes * 2, cancel)
 
         merged = {}
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1096,7 +1138,7 @@ def _parallel_clusters(groups, *, cancel, report, algo, cache=None):
     return ClusterResult(clusters, errors, candidates, False)
 
 
-def compare_folders(*folders: str, combined: bool = False, cache=None,
+def compare_folders(*folders: str, excluded_dirs=(), combined: bool = False, cache=None,
                     excluded_exts: Iterable[str] = (),
                     skip_empty: bool = True,
                     cancel: Optional[CancelToken] = None,
@@ -1120,7 +1162,7 @@ def compare_folders(*folders: str, combined: bool = False, cache=None,
     scanner = partial(_parallel_scan, cache=cache) if combined or cache else _scan_roots
     scan = scanner(roots, excluded_exts=tuple(excluded_exts),
                        skip_empty=skip_empty, cancel=cancel, report=report,
-                       rules=rules)
+                       rules=rules, excluded_dirs=excluded_dirs)
     t1 = time.perf_counter()
 
     # 2개 이상의 폴더에 걸친 크기만 해시한다(한 폴더에만 있는 크기는 볼 필요 없음).
@@ -1686,7 +1728,7 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
     * method="trash": 휴지통으로 보낸다. 휴지통이 없는 드라이브의 파일은
       영구 삭제하지 않고 건너뛴다. method="permanent": 완전 삭제.
     * journal을 주면 지우거나 건너뛴 파일을 한 줄씩 기록한다. 기록에
-      실패하면 그 그룹까지만 처리하고 멈춘다(journal_error).
+      실패하면 다음 파일을 처리하지 않고 멈춘다(journal_error).
     """
     if method not in DELETE_METHODS:
         raise ValueError(f"알 수 없는 삭제 방식: {method}")
@@ -1736,39 +1778,43 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
             break
         stamp = keepers.get(cid) if keepers is not None else None
         keeper_path = stamp.path if stamp is not None else ""
-        group_reason = _keeper_stamp_reason(stamp) if keepers is not None else ""
-
-        ready: List[PlanItem] = []
-        for item in group:
-            reason = group_reason or _target_stamp_reason(
-                item, protection, stamps.get(item.path) if stamps else None)
-            if not reason and method == "trash":
-                reason = trash_unavailable_reason(item.path)
-            if reason:
-                skip(item, reason, keeper_path)
-                done += 1
-                progress()
-            else:
-                ready.append(item)
-        if not ready:
-            continue
-
-        if method == "trash":
-            outcome = _send_to_trash([it.path for it in ready], owner_hwnd)
-            for item in ready:
-                finish(item, outcome.get(item.path, ""), keeper_path)
-                done += 1
-                progress()
-        else:
-            for item in ready:
-                if cancel is not None and cancel.cancelled:
-                    result.cancelled = True
-                    break
-                finish(item, _remove_permanently(item.path), keeper_path)
-                done += 1
-                progress()
-            if result.cancelled:
+        # With a journal, commit each outcome before submitting the next path.
+        width = 1 if journal is not None or method == "permanent" else 16
+        for offset in range(0, len(group), width):
+            if cancel is not None and cancel.cancelled:
+                result.cancelled = True
                 break
+            if journal is not None and journal.write_error:
+                result.journal_error = journal.write_error
+                break
+            group_reason = _keeper_stamp_reason(stamp) if keepers is not None else ""
+            ready = []
+            for item in group[offset:offset+width]:
+                reason = group_reason or _target_stamp_reason(
+                    item, protection, stamps.get(item.path) if stamps else None)
+                if not reason and method == "trash":
+                    reason = trash_unavailable_reason(item.path)
+                if reason:
+                    skip(item, reason, keeper_path)
+                    done += 1
+                    progress()
+                else:
+                    ready.append(item)
+            if not ready:
+                continue
+            if cancel is not None and cancel.cancelled:
+                result.cancelled = True
+                break
+            if method == "trash":
+                outcome = _send_to_trash([it.path for it in ready], owner_hwnd)
+            for item in ready:
+                error = (outcome.get(item.path, "휴지통 결과 누락") if method == "trash"
+                         else _remove_permanently(item.path))
+                finish(item, error, keeper_path)
+                done += 1
+                progress()
+        if result.cancelled or result.journal_error:
+            break
 
     if journal is not None and journal.write_error and not result.journal_error:
         result.journal_error = journal.write_error
@@ -1875,7 +1921,7 @@ def verify_and_delete(plan: Sequence[PlanItem], *, protection=None, deep: bool =
 # 빈 폴더
 # ----------------------------------------------------------------------
 
-def find_empty_dirs(root_dir: str, *, cancel: Optional[CancelToken] = None,
+def find_empty_dirs(root_dir: str, *, excluded_dirs=(), cancel: Optional[CancelToken] = None,
                     report: ProgressCb = None,
                     rules: Optional[ProtectionRules] = None) -> List[str]:
     """삭제 가능한 빈 폴더 목록 (깊은 폴더 -> 얕은 폴더 순).
@@ -1895,7 +1941,7 @@ def find_empty_dirs(root_dir: str, *, cancel: Optional[CancelToken] = None,
     # (os.walk(topdown=False)는 정션을 따라가므로 쓰지 않는다).
     tree = []
     for walked in _walk_no_links(root_dir, lambda _e: None,
-                                 rules=_rules_or_default(rules)):
+                                 rules=_rules_or_default(rules), excluded_dirs=excluded_dirs):
         if cancel is not None and cancel.cancelled:
             break
         tree.append(walked)

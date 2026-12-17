@@ -82,7 +82,7 @@ def pending_file(path):
     return data if isinstance(data, dict) else None
 
 
-def pending():
+def sessions():
     """가장 최근에 저장된 미완료 검사. 오래된 기록은 정리한다."""
     candidates = []
     limit = time.time() - HISTORY_DAYS * 86400
@@ -104,9 +104,12 @@ def pending():
         data = pending_file(path)
         if data:
             candidates.append((mtime, data))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda c: c[0])[1]
+    return sorted(candidates, key=lambda c: c[0], reverse=True)
+
+
+def pending():
+    jobs = sessions()
+    return jobs[0][1] if jobs else None
 
 
 def _session_files(directory):
