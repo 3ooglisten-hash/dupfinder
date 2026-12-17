@@ -19,9 +19,10 @@
   3. 파일 찾기 속도 (루트마다)
   4. 루트마다: 처음 읽기 / 다시 읽기(Windows 캐시) / 읽으면서 해시
   5. 루트마다: 부분 해시(앞뒤 1MB) 초당 파일 수 - 하드디스크 탐색 비용
-  6. 루트가 2개 이상이면: 차례로 읽기 vs 동시에 읽기
-  7. SQLite 저장: 한 건씩 vs 묶어서
-  8. 실제 검사 전체: 처음(기록 없음) vs 두 번째(기록 재사용)
+  6. 루트마다: 작은 파일(2MB 이하)을 1개씩 열 때 vs 여러 개를 동시에 열 때
+  7. 루트가 2개 이상이면: 차례로 읽기 vs 동시에 읽기
+  8. SQLite 저장: 한 건씩 vs 묶어서
+  9. 실제 검사 전체: 처음(기록 없음) vs 두 번째(기록 재사용)
   그리고 최대 메모리 사용량
 
 같은 파일을 두 번 읽으면 Windows가 메모리에 담아 두어 훨씬 빨라집니다.
@@ -56,6 +57,8 @@ import scan_state as state  # noqa: E402
 MiB = 1024 * 1024
 CHUNK = core.CHUNK_SIZE
 MIN_SAMPLE_FILE = MiB          # 읽기 속도는 1MiB 이상 파일로 잰다
+SMALL_FILE = 2 * CHUNK         # 이 크기 이하는 부분 해시가 곧 전체 해시
+MIN_SMALL_PER_LEVEL = 20       # 동시 열기 측정에 단계마다 필요한 최소 파일 수
 
 
 # ----------------------------------------------------------------------
@@ -252,7 +255,11 @@ def scan(root: str) -> dict:
 
 
 def split_samples(entries, sample_bytes: int, partial_files: int, seed: int):
-    """서로 겹치지 않는 파일 묶음 4개(읽기, 해시, 차례, 동시)와 부분 해시용 묶음."""
+    """서로 겹치지 않는 파일 묶음들을 고른다.
+
+    돌려주는 값: (큰 파일 묶음 4개[읽기, 해시, 차례, 동시], 부분 해시용 경로,
+    동시 열기용 작은 파일 경로). 세 가지는 서로 겹치지 않는다.
+    """
     rng = random.Random(seed)
     big = [e for e in entries if e.size >= MIN_SAMPLE_FILE]
     rng.shuffle(big)
@@ -269,7 +276,9 @@ def split_samples(entries, sample_bytes: int, partial_files: int, seed: int):
         used.add(e.path)
     small = [e for e in entries if e.path not in used and e.size > 0]
     rng.shuffle(small)
-    return sets, [e.path for e in small[:partial_files]]
+    partial = [e.path for e in small[:partial_files]]
+    pool = [e.path for e in small[partial_files:] if e.size <= SMALL_FILE]
+    return sets, partial, pool
 
 
 def per_root_reads(sets) -> dict:
@@ -297,6 +306,57 @@ def partial_rate(paths) -> dict:
     seconds = time.perf_counter() - start
     return {"files": done, "failed": failed, "seconds": seconds,
             "files_per_s": done / seconds if seconds else 0.0}
+
+
+def _digest_ok(path: str) -> bool:
+    try:
+        core.partial_digest(path)
+        return True
+    except OSError:
+        return False
+
+
+def small_concurrency(pool, levels, per_level: int):
+    """작은 파일을 스레드 수만 바꿔 가며 해시한다. 단계마다 다른 파일을 쓴다.
+
+    2MB 이하 파일은 부분 해시가 파일 전체를 읽으므로 앱이 실제로 하는
+    일과 같다. 파일이 모자라면 단계당 개수를 줄이고, 그래도 부족하면 None.
+    """
+    levels = sorted({t for t in levels if t >= 1})
+    if not levels:
+        return None
+    per_level = min(per_level, len(pool) // len(levels))
+    if per_level < MIN_SMALL_PER_LEVEL:
+        return None
+    rows = []
+    for index, threads in enumerate(levels):
+        paths = pool[index * per_level:(index + 1) * per_level]
+        start = time.perf_counter()
+        if threads == 1:
+            done = sum(map(_digest_ok, paths))
+        else:
+            with ThreadPoolExecutor(max_workers=threads) as executor:
+                done = sum(executor.map(_digest_ok, paths))
+        seconds = time.perf_counter() - start
+        rows.append({"threads": threads, "files": done,
+                     "failed": len(paths) - done, "seconds": seconds,
+                     "files_per_s": done / seconds if seconds else 0.0})
+    base = rows[0]["files_per_s"]
+    for row in rows:
+        row["speedup"] = row["files_per_s"] / base if base else 0.0
+    best = max(rows, key=lambda r: r["files_per_s"])
+    return {"files_per_level": per_level, "levels": rows,
+            "best_threads": best["threads"], "best_speedup": best["speedup"]}
+
+
+def parse_levels(text: str):
+    try:
+        levels = sorted({int(part) for part in text.split(",") if part.strip()})
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"숫자를 쉼표로 이어 주세요: {text}")
+    if not levels or levels[0] < 1 or levels[-1] > 64:
+        raise argparse.ArgumentTypeError("스레드 수는 1~64 사이로 주세요")
+    return levels
 
 
 def parallel_vs_sequential(per_root_sets) -> dict:
@@ -425,6 +485,20 @@ def render_markdown(report: dict) -> str:
             f"{reads.get('warm_mb_s', 0):.0f} MiB/s | "
             f"{reads.get('hash_mb_s', 0):.0f} MiB/s | {partial} |")
 
+    conc = [(r["label"], r["concurrency"]) for r in report["roots"]
+            if r.get("concurrency")]
+    if conc:
+        levels = [row["threads"] for row in conc[0][1]["levels"]]
+        lines += ["", "## 작은 파일 동시 열기 (2MB 이하, 초당 파일 수)", "",
+                  "| 루트 | " + " | ".join(f"{t}개 동시" for t in levels) + " |",
+                  "|---|" + "---|" * len(levels)]
+        for label, c in conc:
+            cells = [f"{row['files_per_s']:,.0f} ({row['speedup']:.1f}배)"
+                     for row in c["levels"]]
+            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+        lines += ["", "괄호 안은 1개씩 열 때 대비 배율입니다. 단계마다 서로 다른 "
+                  f"파일 {conc[0][1]['files_per_level']:,}개를 썼습니다."]
+
     par = report.get("parallel")
     if par:
         where = "같은 물리 디스크" if par.get("same_disk") else "서로 다른 물리 디스크"
@@ -464,6 +538,9 @@ def render_markdown(report: dict) -> str:
               "- '처음 읽기'도 지나치게 빠르면 최근에 연 파일이라 캐시에 있었을 "
               "수 있습니다. PC를 다시 켠 직후에 재면 더 정확합니다.",
               "- '읽기+해시'가 '처음 읽기'보다 많이 느리면 CPU가 병목입니다.",
+              "- '작은 파일 동시 열기' 배율이 크면 파일을 여는 대기 시간(보안 "
+              "프로그램 검사 등)이 병목입니다. 앱은 지금 물리 디스크마다 파일을 "
+              "하나씩 열므로, SSD에서 배율이 크면 개선 여지가 큽니다.",
               "- 하드디스크(HDD)는 같은 디스크의 두 폴더를 동시에 읽으면 오히려 "
               "느려지는 것이 보통입니다.",
               "- SSD는 같은 디스크에서도 동시에 읽으면 빨라질 수 있습니다. 앱은 "
@@ -491,6 +568,10 @@ def parse_args(argv=None):
                         help="루트마다 측정 하나에 읽을 양(MiB). 기본 256")
     parser.add_argument("--partial-files", type=int, default=500,
                         help="부분 해시를 잴 파일 수. 기본 500")
+    parser.add_argument("--threads", type=parse_levels, default=[1, 2, 4, 8, 16],
+                        help="작은 파일 동시 열기에서 비교할 스레드 수. 기본 1,2,4,8,16")
+    parser.add_argument("--small-files", type=int, default=300,
+                        help="작은 파일 동시 열기에서 단계마다 열 파일 수. 기본 300")
     parser.add_argument("--pipeline-limit-gb", type=float, default=50.0,
                         help="실제 검사에서 해시할 양이 이보다 크면 건너뜀. 기본 50")
     parser.add_argument("--skip-pipeline", action="store_true",
@@ -516,13 +597,13 @@ def check_roots(roots) -> str:
 def measure(roots, args, report: dict, work: Path) -> None:
     sample_bytes = args.sample_mb * MiB
 
-    say("\n[1/8] 환경 확인")
+    say("\n[1/9] 환경 확인")
     report["environment"] = environment(roots, args.show_paths)
     for r in report["environment"]["roots"]:
         say(f"  {r['label']}: {r['disk_key'][0]} {r['disk_key'][1]} · "
             f"{r.get('media', '?')} · {r['filesystem']}")
 
-    say("\n[2/8] CPU 해시 속도")
+    say("\n[2/9] CPU 해시 속도")
     report["cpu_sha256_mb_s"] = cpu_hash_speed()
     say(f"  SHA-256 {report['cpu_sha256_mb_s']:.0f} MiB/s")
 
@@ -530,18 +611,18 @@ def measure(roots, args, report: dict, work: Path) -> None:
     all_entries = []
     for index, root in enumerate(roots):
         label = report["environment"]["roots"][index]["label"]
-        say(f"\n[3/8] 파일 찾기 · {label}")
+        say(f"\n[3/9] 파일 찾기 · {label}")
         scanned = scan(root)
         say(f"  {scanned['files']:,}개 · {core.human_size(scanned['bytes'])} · "
             f"{scanned['seconds']:.1f}초 ({scanned['files_per_s']:,.0f}개/초)")
         entry = {"label": label, "scan": scanned}
         report["roots"].append(entry)
         all_entries.extend(scanned["entries"])
-        sets, small = split_samples(scanned["entries"], sample_bytes,
-                                    args.partial_files, args.seed + index)
+        sets, small, pool = split_samples(scanned["entries"], sample_bytes,
+                                          args.partial_files, args.seed + index)
         per_root_sets.append(sets)
 
-        say(f"[4/8] 읽기 속도 · {label}")
+        say(f"[4/9] 읽기 속도 · {label}")
         if not sets[0]:
             say("  1MiB 이상 파일이 없어 건너뜁니다")
         else:
@@ -550,7 +631,7 @@ def measure(roots, args, report: dict, work: Path) -> None:
             say(f"  처음 {r['cold_mb_s']:.0f} · 다시 {r['warm_mb_s']:.0f} · "
                 f"해시 포함 {r['hash_mb_s']:.0f} MiB/s")
 
-        say(f"[5/8] 부분 해시 · {label}")
+        say(f"[5/9] 부분 해시 · {label}")
         entry["partial"] = partial_rate(small)
         if entry["partial"]["files"]:
             say(f"  {entry['partial']['files']:,}개 · "
@@ -558,8 +639,20 @@ def measure(roots, args, report: dict, work: Path) -> None:
         else:
             say("  잴 파일이 남지 않아 건너뜁니다(--sample-mb를 줄여 보세요)")
 
+        say(f"[6/9] 작은 파일 동시 열기 · {label}")
+        entry["concurrency"] = small_concurrency(pool, args.threads,
+                                                 args.small_files)
+        if entry["concurrency"]:
+            say("  " + " · ".join(
+                f"{row['threads']}개 {row['files_per_s']:,.0f}개/초"
+                for row in entry["concurrency"]["levels"]))
+            say(f"  가장 빠름: {entry['concurrency']['best_threads']}개 동시 "
+                f"({entry['concurrency']['best_speedup']:.1f}배)")
+        else:
+            say("  2MB 이하 파일이 모자라 건너뜁니다")
+
     if len(roots) > 1 and all(s[2] and s[3] for s in per_root_sets):
-        say("\n[6/8] 차례로 읽기 vs 동시에 읽기")
+        say("\n[7/9] 차례로 읽기 vs 동시에 읽기")
         report["parallel"] = parallel_vs_sequential(per_root_sets)
         keys = {tuple(r["disk_key"]) for r in report["environment"]["roots"]}
         report["parallel"]["same_disk"] = len(keys) < len(roots)
@@ -567,15 +660,15 @@ def measure(roots, args, report: dict, work: Path) -> None:
         say(f"  차례로 {p['sequential_mb_s']:.0f} · 동시에 {p['parallel_mb_s']:.0f} "
             f"MiB/s ({p['speedup']:.2f}배)")
     else:
-        say("\n[6/8] 동시 읽기: 루트가 하나이거나 큰 파일이 부족해 건너뜁니다")
+        say("\n[7/9] 동시 읽기: 루트가 하나이거나 큰 파일이 부족해 건너뜁니다")
 
-    say("\n[7/8] 검사 기록(SQLite) 저장 속도")
+    say("\n[8/9] 검사 기록(SQLite) 저장 속도")
     report["sqlite"] = sqlite_speed(work)
     sq = report["sqlite"]
     say(f"  한 건씩 {sq['one_by_one']['rows_per_s']:,.0f}건/초 · "
         f"묶어서 {sq['batched']['rows_per_s']:,.0f}건/초")
 
-    say("\n[8/8] 실제 검사 전체")
+    say("\n[9/9] 실제 검사 전체")
     need = candidate_bytes(all_entries)
     limit = args.pipeline_limit_gb * 1024 ** 3
     if args.skip_pipeline:
@@ -623,6 +716,8 @@ def main(argv=None) -> int:
     report = {"started": time.strftime("%Y-%m-%d %H:%M:%S"),
               "options": {"sample_mb": args.sample_mb,
                           "partial_files": args.partial_files,
+                          "threads": args.threads,
+                          "small_files": args.small_files,
                           "roots": len(roots)},
               "roots": []}
     work = Path(tempfile.mkdtemp(prefix="dupfinder-bench-"))
