@@ -17,6 +17,33 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dup_core as core  # noqa: E402
+from unittest import mock  # noqa: E402
+
+_ORIGINAL_RULES = core.default_protection_rules
+
+
+def _rules_for_tests() -> core.ProtectionRules:
+    """보통 PC와 CI의 임시 폴더는 AppData 아래라서 기본 규칙이면 테스트 파일이
+    모두 보호 대상이 된다. 임시 폴더를 덮는 규칙만 빼고 나머지는 그대로 쓴다."""
+    rules = _ORIGINAL_RULES()
+    temp = tempfile.gettempdir()
+    temp_keys = {os.path.normcase(os.path.abspath(temp)),
+                 os.path.normcase(os.path.realpath(temp))}
+    if not any(rules.path_reason(t, is_dir=True) for t in temp_keys):
+        return rules
+    return core.ProtectionRules(
+        names=rules.names - {"appdata"},
+        root_names=rules.root_names,
+        system_dirs=tuple(k for k in rules.system_dirs
+                          if not any(core._is_under(t, k) for t in temp_keys)))
+
+
+def setUpModule() -> None:
+    core.default_protection_rules = _rules_for_tests
+
+
+def tearDownModule() -> None:
+    core.default_protection_rules = _ORIGINAL_RULES
 
 
 class TempDirTestCase(unittest.TestCase):
@@ -723,6 +750,272 @@ class TestCompareFolders(TempDirTestCase):
         token.cancel()
         res = core.compare_folders(self.a, self.b, cancel=token)
         self.assertTrue(res.cancelled)
+
+
+def _set_offline(path: str) -> bool:
+    """클라우드 전용 파일 흉내(오프라인 속성). 설정할 수 없으면 False."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    attrs = ctypes.windll.kernel32.GetFileAttributesW(path)
+    if attrs == 0xFFFFFFFF:
+        return False
+    ok = ctypes.windll.kernel32.SetFileAttributesW(
+        path, attrs | core.FILE_ATTRIBUTE_OFFLINE)
+    return bool(ok) and core._is_cloud_only(os.lstat(path))
+
+
+class TestProtection(TempDirTestCase):
+    def test_scan_skips_protected_folders(self) -> None:
+        a = self.write("proj/a.bin", b"same")
+        b = self.write("proj/b.bin", b"same")
+        self.write("proj/.git/objects/x.bin", b"same")
+        self.write("proj/node_modules/pkg/y.bin", b"same")
+        res = core.find_duplicates(self.root)
+        self.assertEqual(sorted(it.path for it in res.plan), sorted([a, b]))
+        self.assertEqual(res.scan.skipped_protected, 2)
+
+    def test_scan_skips_system_folder_given_by_environment(self) -> None:
+        fake_pf = os.path.join(self.root, "pf")
+        self.write("pf/app1/same.dll", b"dll")
+        self.write("pf/app2/same.dll", b"dll")
+        rules = core.ProtectionRules(system_dirs=(core._abs_key(fake_pf),))
+        res = core.find_duplicates(self.root, rules=rules)
+        self.assertEqual(res.plan, [])
+        self.assertEqual(res.scan.skipped_protected, 1)
+
+    def test_root_level_names_are_only_protected_at_drive_root(self) -> None:
+        rules = core.ProtectionRules()
+        self.assertEqual(rules.path_reason(r"D:\backup\windows\a.jpg"), "")
+        self.assertNotEqual(rules.path_reason(r"D:\Windows\a.dll"), "")
+        self.assertNotEqual(
+            rules.path_reason(r"C:\Program Files\app\x.dll"), "")
+        self.assertNotEqual(
+            rules.path_reason(r"E:\work\site\node_modules\x\i.js"), "")
+        self.assertEqual(rules.path_reason(r"E:\work\node_modules.txt"), "")
+
+    def test_check_scan_root(self) -> None:
+        self.assertEqual(core.check_scan_root(self.root), "")
+        self.assertNotEqual(
+            core.check_scan_root(os.path.join(self.root, "x", ".git")), "")
+        self.assertNotEqual(core.check_scan_root(r"C:\Program Files"), "")
+
+    def test_verify_refuses_target_in_protected_folder(self) -> None:
+        keep = self.write("k.bin", b"same")
+        target = self.write("repo/.git/t.bin", b"same")
+        items = [core.PlanItem(keep, 4, 0, 0, 1, "", True),
+                 core.PlanItem(target, 4, 0, 0, 1, "", False)]
+        res = core.verify_items(items)
+        self.assertEqual(res.ok, [])
+        self.assertEqual([it.path for it in res.protected], [target])
+
+    def test_empty_dirs_leave_git_internals_alone(self) -> None:
+        os.makedirs(os.path.join(self.root, "repo", ".git", "refs", "heads"))
+        os.makedirs(os.path.join(self.root, "empty"))
+        dirs = [os.path.relpath(d, self.root)
+                for d in core.find_empty_dirs(self.root)]
+        self.assertEqual(dirs, ["empty"])
+
+    def test_onedrive_detection(self) -> None:
+        inside = os.path.join(self.root, "od", "사진", "a.jpg")
+        roots = (core._abs_key(os.path.join(self.root, "od")),)
+        self.assertTrue(core.in_onedrive(inside, roots))
+        self.assertFalse(core.in_onedrive(
+            os.path.join(self.root, "odx", "a.jpg"), roots))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 전용")
+    def test_known_folder_returns_existing_folder(self) -> None:
+        path = core.known_folder("downloads")
+        self.assertTrue(os.path.isabs(path))
+
+
+class TestCloudFiles(TempDirTestCase):
+    def test_scan_skips_cloud_only_files(self) -> None:
+        a = self.write("a.bin", b"same")
+        b = self.write("b.bin", b"same")
+        cloud = self.write("c.bin", b"same")
+        if not _set_offline(cloud):
+            self.skipTest("오프라인 속성을 설정할 수 없는 환경")
+        res = core.find_duplicates(self.root)
+        self.assertEqual(sorted(it.path for it in res.plan), sorted([a, b]))
+        self.assertEqual(res.scan.skipped_cloud, 1)
+
+    def test_verify_skips_cloud_target_and_blocks_cloud_keeper(self) -> None:
+        keep = self.write("k.bin", b"same")
+        target = self.write("t.bin", b"same")
+        if not _set_offline(target):
+            self.skipTest("오프라인 속성을 설정할 수 없는 환경")
+        items = [core.PlanItem(keep, 4, 0, 0, 1, "", True),
+                 core.PlanItem(target, 4, 0, 0, 1, "", False)]
+        res = core.verify_items(items)
+        self.assertEqual([it.path for it in res.cloud], [target])
+        self.assertEqual(res.ok, [])
+
+        swapped = [core.PlanItem(target, 4, 0, 0, 2, "", True),
+                   core.PlanItem(keep, 4, 0, 0, 2, "", False)]
+        res = core.verify_items(swapped)
+        self.assertEqual(len(res.blocked), 1)
+        self.assertEqual(res.ok, [])
+
+
+class TestKeeperRecheck(TempDirTestCase):
+    def _verified(self):
+        files = self.make_dupset()
+        plan = core.find_duplicates(self.root).plan
+        verify = core.verify_items(plan)
+        self.assertEqual(len(verify.ok), 2)
+        return files, verify
+
+    def test_group_is_kept_when_keeper_disappears_after_verify(self) -> None:
+        files, verify = self._verified()
+        os.remove(files["keep"])           # 다른 프로그램·동기화가 지움
+        res = core.delete_files(verify.ok, keepers=verify.keepers)
+        self.assertEqual(res.deleted, 0)
+        self.assertEqual(res.skipped, 2)
+        self.assertTrue(os.path.exists(files["a"]))
+        self.assertTrue(os.path.exists(files["b"]))
+
+    def test_group_is_kept_when_keeper_changes_after_verify(self) -> None:
+        files, verify = self._verified()
+        with open(files["keep"], "ab") as f:
+            f.write(b"!")
+        res = core.delete_files(verify.ok, keepers=verify.keepers)
+        self.assertEqual(res.deleted, 0)
+        self.assertTrue(all("유지 파일" in reason for _p, reason in res.skips))
+
+    def test_verify_records_keeper_for_passed_groups(self) -> None:
+        files, verify = self._verified()
+        self.assertEqual([s.path for s in verify.keepers.values()],
+                         [files["keep"]])
+
+
+class TestJournal(TempDirTestCase):
+    def _rows(self, path: str):
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            return list(csv.DictReader(f))
+
+    def test_journal_records_deleted_and_skipped_files(self) -> None:
+        files = self.make_dupset()
+        plan = core.find_duplicates(self.root).plan
+        verify = core.verify_items(plan)
+        with open(files["a"], "ab") as f:          # 검증 이후 바뀐 대상
+            f.write(b"!")
+        log_dir = os.path.join(self.root, "logs")
+        with core.DeletionJournal(log_dir) as journal:
+            res = core.delete_files(verify.ok, keepers=verify.keepers,
+                                    journal=journal)
+        self.assertEqual((res.deleted, res.skipped), (1, 1))
+        rows = self._rows(journal.path)
+        self.assertEqual(list(rows[0].keys()), core.JOURNAL_FIELDS)
+        by_path = {r["path"]: r for r in rows}
+        self.assertEqual(by_path[files["b"]]["result"], "영구 삭제")
+        self.assertEqual(by_path[files["b"]]["keeper_path"], files["keep"])
+        self.assertEqual(by_path[files["a"]]["result"], "건너뜀")
+        self.assertTrue(by_path[files["a"]]["reason"])
+
+    def test_empty_journal_leaves_no_file(self) -> None:
+        log_dir = os.path.join(self.root, "logs")
+        journal = core.DeletionJournal(log_dir)
+        journal.close()
+        self.assertEqual(journal.path, "")
+        self.assertEqual(os.listdir(log_dir), [])
+
+
+class TestDeleteMethods(TempDirTestCase):
+    def _items(self):
+        paths = [self.write("a.bin", b"x"), self.write("b.bin", b"x")]
+        return paths, [core.PlanItem(p, 1, 0, 0, 1, "", False) for p in paths]
+
+    def test_unknown_method_is_rejected(self) -> None:
+        _paths, items = self._items()
+        with self.assertRaises(ValueError):
+            core.delete_files(items, method="shred")
+
+    def test_trash_never_falls_back_to_permanent_delete(self) -> None:
+        paths, items = self._items()
+        with mock.patch.object(core, "trash_unavailable_reason",
+                               return_value="휴지통이 없는 드라이브"), \
+                mock.patch.object(core, "_send_to_trash",
+                                  side_effect=AssertionError("호출 안 됨")):
+            res = core.delete_files(items, method="trash")
+        self.assertEqual((res.deleted, res.skipped), (0, 2))
+        self.assertTrue(all(os.path.exists(p) for p in paths))
+
+    def test_trash_reports_each_file(self) -> None:
+        paths, items = self._items()
+        outcome = {paths[0]: "", paths[1]: "휴지통으로 보내지 못했습니다"}
+        with mock.patch.object(core, "trash_unavailable_reason",
+                               return_value=""), \
+                mock.patch.object(core, "_send_to_trash",
+                                  return_value=outcome) as send:
+            res = core.delete_files(items, method="trash")
+        send.assert_called_once_with(paths, None)
+        self.assertEqual((res.deleted, res.failed), (1, 1))
+        self.assertEqual(res.removed, {paths[0]})
+
+    @unittest.skipUnless(os.name == "nt", "Windows 전용")
+    def test_failed_delete_does_not_make_file_read_only(self) -> None:
+        path = self.write("locked.bin", b"x")
+        with open(path, "rb"):                 # 열려 있으면 지울 수 없다
+            error = core._remove_permanently(path)
+        self.assertTrue(error)
+        self.assertTrue(os.stat(path).st_mode & stat.S_IWRITE)
+
+    @unittest.skipUnless(os.environ.get("DUPFINDER_REAL_TRASH") == "1",
+                         "실제 휴지통 사용 (DUPFINDER_REAL_TRASH=1일 때만)")
+    def test_real_recycle_bin(self) -> None:
+        path = self.write("dupfinder-trash-test.txt", b"dupfinder test")
+        if core.trash_unavailable_reason(path):
+            self.skipTest("휴지통이 없는 드라이브")
+        self.assertEqual(core._send_to_trash([path]), {path: ""})
+        self.assertFalse(os.path.exists(path))
+
+
+class TestReviewFollowUps(TempDirTestCase):
+    def test_journal_write_failure_stops_before_next_group(self) -> None:
+        paths = [self.write(f"g{i}/{n}.bin", b"x") for i in (1, 2)
+                 for n in ("k", "t")]
+        items = [core.PlanItem(paths[1], 1, 0, 0, 1, "", False),
+                 core.PlanItem(paths[3], 1, 0, 0, 2, "", False)]
+        keepers = {1: core.KeeperStamp(paths[0], 1, 0),
+                   2: core.KeeperStamp(paths[2], 1, 0)}
+        journal = core.DeletionJournal(os.path.join(self.root, "logs"))
+        journal._file.close()                  # 쓰기 실패 흉내
+        res = core.delete_files(items, keepers=keepers, journal=journal)
+        journal.close()
+        self.assertTrue(res.journal_error)
+        self.assertEqual(res.deleted, 1)        # 첫 그룹만 처리하고 멈춤
+        self.assertTrue(os.path.exists(paths[3]))
+
+    def test_cloud_keeper_blocks_group_even_without_deep_check(self) -> None:
+        keep = self.write("k.bin", b"same")
+        target = self.write("t.bin", b"same")
+        if not _set_offline(keep):
+            self.skipTest("오프라인 속성을 설정할 수 없는 환경")
+        items = [core.PlanItem(keep, 4, 0, 0, 1, "", True),
+                 core.PlanItem(target, 4, 0, 0, 1, "", False)]
+        res = core.verify_items(items, deep=False)
+        self.assertEqual(len(res.blocked), 1)
+        self.assertEqual(res.ok, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 전용")
+    def test_verify_refuses_system_attribute_target(self) -> None:
+        import ctypes
+        keep = self.write("k.ini", b"same")
+        target = self.write("sub/desktop.ini", b"same")
+        ctypes.windll.kernel32.SetFileAttributesW(
+            target, core.FILE_ATTRIBUTE_SYSTEM)
+        items = [core.PlanItem(keep, 4, 0, 0, 1, "", True),
+                 core.PlanItem(target, 4, 0, 0, 1, "", False)]
+        res = core.verify_items(items)
+        self.assertEqual([it.path for it in res.protected], [target])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 전용")
+    def test_temp_folder_is_on_a_trash_capable_or_reported_drive(self) -> None:
+        path = self.write("x.bin", b"x")
+        root = core._volume_root(path)
+        self.assertTrue(root.endswith("\\"))
+        self.assertIsInstance(core.trash_unavailable_reason(path), str)
 
 
 if __name__ == "__main__":
