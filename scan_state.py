@@ -13,7 +13,8 @@ import threading
 import time
 
 BASE = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "dupfinder" / "scan-v3"
-SESSION = BASE / "unfinished.json"
+SESSION = BASE / "unfinished.json"   # 이전 버전의 단일 이어하기 파일(읽기만 한다)
+SESSIONS_DIR = "sessions"            # 검사마다 <id>.json 하나
 DB_NAME = "hashes.db"
 HISTORY_DAYS = 90            # 이 기간 동안 다시 보지 않은 파일의 기록은 지운다
 _TOUCH_INTERVAL = 86400      # 마지막 사용 시각은 하루에 한 번만 갱신
@@ -27,27 +28,99 @@ def root_ids(roots):
     return result
 
 
+def _session_dir():
+    return BASE / SESSIONS_DIR
+
+
+def _session_path(job_id):
+    name = "".join(c for c in str(job_id) if c.isalnum() or c in "-_")
+    if not name:
+        raise ValueError("검사 ID가 없습니다")
+    return _session_dir() / f"{name}.json"
+
+
 def checkpoint(settings):
-    BASE.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=BASE, delete=False) as f:
+    """이어하기 정보를 검사마다 따로 저장한다(settings["id"]).
+
+    여러 창에서 동시에 검사해도 서로의 이어하기 정보를 덮어쓰지 않는다.
+    실패하면 OSError/ValueError를 그대로 올린다. 호출측은 경고만 하고
+    검사를 계속하면 된다.
+    """
+    target = _session_path(settings.get("id"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=target.parent,
+                                     delete=False) as f:
         json.dump(settings, f)
-    os.replace(f.name, SESSION)
+    os.replace(f.name, target)
+
+
+def finish(job_id):
+    """끝난 검사의 이어하기 정보를 지운다. 실패해도 조용히 넘어간다."""
+    paths = [SESSION]
+    try:
+        paths.insert(0, _session_path(job_id))
+    except ValueError:
+        pass
+    for path in paths:
+        try:
+            if path == SESSION and pending_file(path).get("id") != job_id:
+                continue
+            path.unlink()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def pending_file(path):
+    try:
+        data = json.loads(Path(path).read_text("utf8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def pending():
+    """가장 최근에 저장된 미완료 검사. 오래된 기록은 정리한다."""
+    candidates = []
+    limit = time.time() - HISTORY_DAYS * 86400
     try:
-        return json.loads(SESSION.read_text("utf8"))
-    except (OSError, ValueError):
+        files = list(_session_dir().glob("*.json"))
+    except OSError:
+        files = []
+    for path in files + [SESSION]:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime < limit:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        data = pending_file(path)
+        if data:
+            candidates.append((mtime, data))
+    if not candidates:
         return None
+    return max(candidates, key=lambda c: c[0])[1]
+
+
+def _session_files(directory):
+    try:
+        return list((directory / SESSIONS_DIR).glob("*.json"))
+    except OSError:
+        return []
 
 
 def history_size(directory=None):
     """해시 기록과 중단 검사 파일이 차지하는 바이트 수."""
     directory = Path(directory or BASE)
     total = 0
-    for name in (DB_NAME, DB_NAME + "-wal", DB_NAME + "-shm", SESSION.name):
+    names = [directory / n for n in (DB_NAME, DB_NAME + "-wal", DB_NAME + "-shm",
+                                     SESSION.name)]
+    for path in names + _session_files(directory):
         try:
-            total += (directory / name).stat().st_size
+            total += path.stat().st_size
         except OSError:
             pass
     return total
@@ -57,13 +130,15 @@ def clear_history(directory=None):
     """해시 기록과 중단 검사 파일을 지운다. 지우지 못한 파일 이름 목록을 돌려준다."""
     directory = Path(directory or BASE)
     failed = []
-    for name in (DB_NAME, DB_NAME + "-wal", DB_NAME + "-shm", SESSION.name):
+    names = [directory / n for n in (DB_NAME, DB_NAME + "-wal", DB_NAME + "-shm",
+                                     SESSION.name)]
+    for path in names + _session_files(directory):
         try:
-            (directory / name).unlink()
+            path.unlink()
         except FileNotFoundError:
             pass
         except OSError:
-            failed.append(name)
+            failed.append(path.name)
     return failed
 
 

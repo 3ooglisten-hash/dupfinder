@@ -1156,11 +1156,37 @@ class BlockedGroup:
 
 @dataclass
 class KeeperStamp:
-    """검증을 통과한 유지 파일의 상태. 삭제 직전에 다시 대조한다."""
+    """검증을 통과한 파일의 상태. 삭제 직전에 다시 대조한다.
+
+    크기·수정 시간만 보면, 같은 크기와 수정 시간을 가진 다른 파일로 바뀐
+    경우를 놓친다. 그래서 파일 번호(볼륨·inode)와 만든/변경 시간까지
+    남긴다. 0이면 그 항목은 비교하지 않는다(예전 호출 호환).
+    """
 
     path: str
     size: int
     mtime_ns: int
+    dev: int = 0
+    ino: int = 0
+    ctime_ns: int = 0
+
+
+def _stamp_of(path: str, st: os.stat_result) -> KeeperStamp:
+    return KeeperStamp(path, st.st_size, st.st_mtime_ns,
+                       st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
+def _stamp_change(stamp: KeeperStamp, st: os.stat_result) -> str:
+    """stamp 이후 바뀐 점. 바뀌지 않았으면 빈 문자열."""
+    if st.st_size != stamp.size:
+        return "크기가 바뀌었습니다"
+    if stamp.mtime_ns and st.st_mtime_ns != stamp.mtime_ns:
+        return "수정 시간이 바뀌었습니다"
+    if stamp.ino and st.st_ino and (st.st_dev, st.st_ino) != (stamp.dev, stamp.ino):
+        return "다른 파일로 바뀌었습니다"
+    if stamp.ctime_ns and st.st_ctime_ns != stamp.ctime_ns:
+        return "다른 파일로 바뀌었습니다"
+    return ""
 
 
 @dataclass
@@ -1174,6 +1200,7 @@ class VerifyResult:
     protected: List[PlanItem] = field(default_factory=list)   # 보호 폴더 안의 대상
     cloud: List[PlanItem] = field(default_factory=list)       # 클라우드에만 있는 대상
     keepers: Dict[int, KeeperStamp] = field(default_factory=dict)  # 통과한 그룹
+    stamps: Dict[str, KeeperStamp] = field(default_factory=dict)   # 통과한 대상
     size_only: int = 0          # deep=False로 크기만 확인한 항목 수
     cancelled: bool = False
 
@@ -1274,11 +1301,18 @@ def verify_items(items: Sequence[PlanItem], *, deep: bool = True,
                            "없습니다")
             elif deep:
                 try:
-                    keeper_hash = full_digest(keeper.path, algo)
+                    keeper_hash = full_digest(keeper.path, algo, cancel)
+                    after = os.stat(keeper.path)
                 except OSError as exc:
+                    if cancel is not None and cancel.cancelled:
+                        result.cancelled = True
+                        break
                     problem = f"유지 파일 해시 실패: {exc}"
                 else:
-                    if keeper.digest and keeper_hash != keeper.digest:
+                    change = _stamp_change(_stamp_of(keeper.path, keeper_stat), after)
+                    if change:
+                        problem = f"유지 파일이 검증 중에 바뀌었습니다({change})"
+                    elif keeper.digest and keeper_hash != keeper.digest:
                         problem = "유지 파일 내용이 저장된 해시와 다릅니다"
         tick()
 
@@ -1289,8 +1323,7 @@ def verify_items(items: Sequence[PlanItem], *, deep: bool = True,
                 tick()
             continue
         assert keeper_stat is not None
-        result.keepers[cid] = KeeperStamp(
-            keeper.path, keeper_stat.st_size, keeper_stat.st_mtime_ns)
+        result.keepers[cid] = _stamp_of(keeper.path, keeper_stat)
 
         for it in targets:
             if cancel is not None and cancel.cancelled:
@@ -1322,18 +1355,26 @@ def verify_items(items: Sequence[PlanItem], *, deep: bool = True,
                     result.cloud.append(it)
                 elif deep:
                     try:
-                        digest = full_digest(it.path, algo)
+                        digest = full_digest(it.path, algo, cancel)
+                        after = os.stat(it.path)
                     except OSError:
+                        if cancel is not None and cancel.cancelled:
+                            result.cancelled = True
+                            break
                         result.errors.append(it)
                     else:
-                        if it.digest and digest != it.digest:
+                        if _stamp_change(_stamp_of(it.path, st), after):
+                            result.changed.append(it)
+                        elif it.digest and digest != it.digest:
                             result.changed.append(it)
                         elif keeper_hash is not None and digest != keeper_hash:
                             result.changed.append(it)
                         else:
                             result.ok.append(it)
+                            result.stamps[it.path] = _stamp_of(it.path, after)
                 else:
                     result.ok.append(it)
+                    result.stamps[it.path] = _stamp_of(it.path, st)
                     result.size_only += 1
             tick()
 
@@ -1360,7 +1401,7 @@ class DeleteResult:
     removed: Set[str] = field(default_factory=set)
     cancelled: bool = False
     elapsed: float = 0.0
-    method: str = "permanent"   # "trash"(휴지통) 또는 "permanent"(영구 삭제)
+    method: str = "trash"       # "trash"(휴지통) 또는 "permanent"(영구 삭제)
     journal_error: str = ""     # 삭제 기록에 실패해 멈췄으면 그 이유
 
 
@@ -1575,7 +1616,8 @@ def _remove_permanently(path: str) -> str:
             return str(first_error)
 
 
-def _target_stamp_reason(item: PlanItem, protection=None) -> str:
+def _target_stamp_reason(item: PlanItem, protection=None,
+                         stamp: Optional[KeeperStamp] = None) -> str:
     if protection and protection.contains(item.path):
         return "원본 드라이브 보호"
     try:
@@ -1584,11 +1626,10 @@ def _target_stamp_reason(item: PlanItem, protection=None) -> str:
         return "검증 이후 사라졌습니다"
     except OSError as exc:
         return f"검증 이후 접근할 수 없습니다: {exc}"
-    if st.st_size != item.size:
-        return "검증 이후 크기가 바뀌었습니다"
-    if item.mtime_ns and st.st_mtime_ns != item.mtime_ns:
-        return "검증 이후 수정 시간이 바뀌었습니다"
-    return ""
+    if stamp is None:
+        stamp = KeeperStamp(item.path, item.size, item.mtime_ns)
+    change = _stamp_change(stamp, st)
+    return f"검증 이후 {change}" if change else ""
 
 
 def _keeper_stamp_reason(stamp: Optional[KeeperStamp]) -> str:
@@ -1600,18 +1641,16 @@ def _keeper_stamp_reason(stamp: Optional[KeeperStamp]) -> str:
         return "유지 파일이 검증 이후 사라졌습니다"
     except OSError as exc:
         return f"유지 파일에 접근할 수 없습니다: {exc}"
-    if st.st_size != stamp.size:
-        return "유지 파일 크기가 검증 이후 바뀌었습니다"
-    if stamp.mtime_ns and st.st_mtime_ns != stamp.mtime_ns:
-        return "유지 파일이 검증 이후 수정되었습니다"
-    return ""
+    change = _stamp_change(stamp, st)
+    return f"유지 파일이 검증 이후 {change}" if change else ""
 
 
 def delete_files(items: Sequence[PlanItem], *, protection=None,
                  cancel: Optional[CancelToken] = None,
                  report: ProgressCb = None,
                  keepers: Optional[Dict[int, KeeperStamp]] = None,
-                 method: str = "permanent",
+                 stamps: Optional[Dict[str, KeeperStamp]] = None,
+                 method: str = "trash",
                  journal: Optional[DeletionJournal] = None,
                  owner_hwnd: Optional[int] = None) -> DeleteResult:
     """그룹 단위로 파일을 지운다.
@@ -1622,7 +1661,9 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
       파일을 다시 확인한다. 검증 이후 유지 파일이 사라졌거나 바뀌었으면 그
       그룹은 하나도 지우지 않는다. 검증에 오래 걸리는 큰 계획에서 마지막
       사본까지 지워지는 사고를 막는다.
-    * 대상도 크기/수정시간을 다시 확인해, 검증 이후 바뀐 파일은 건너뛴다.
+    * 대상도 크기·수정 시간·파일 번호를 다시 확인해, 검증 이후 바뀌거나
+      다른 파일로 바뀐 파일은 건너뛴다(stamps가 있으면 검증 때 상태와 대조).
+    * 기본은 휴지통(method="trash")이다. 영구 삭제는 명시해야 한다.
     * method="trash": 휴지통으로 보낸다. 휴지통이 없는 드라이브의 파일은
       영구 삭제하지 않고 건너뛴다. method="permanent": 완전 삭제.
     * journal을 주면 지우거나 건너뛴 파일을 한 줄씩 기록한다. 기록에
@@ -1680,7 +1721,8 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
 
         ready: List[PlanItem] = []
         for item in group:
-            reason = group_reason or _target_stamp_reason(item, protection)
+            reason = group_reason or _target_stamp_reason(
+                item, protection, stamps.get(item.path) if stamps else None)
             if not reason and method == "trash":
                 reason = trash_unavailable_reason(item.path)
             if reason:
@@ -1724,33 +1766,89 @@ class DeleteRun:
     journal_path: str = ""     # 삭제 기록 CSV (호출측이 채움)
 
 
+def _merge_verify(total: VerifyResult, part: VerifyResult) -> None:
+    for name in ("ok", "missing", "changed", "errors", "links", "blocked",
+                 "protected", "cloud"):
+        getattr(total, name).extend(getattr(part, name))
+    total.keepers.update(part.keepers)
+    total.stamps.update(part.stamps)
+    total.size_only += part.size_only
+    total.cancelled = total.cancelled or part.cancelled
+
+
+def _merge_delete(total: DeleteResult, part: DeleteResult) -> None:
+    for name in ("attempted", "deleted", "skipped", "failed"):
+        setattr(total, name, getattr(total, name) + getattr(part, name))
+    room = MAX_RECORDED_FAILURES
+    total.failures.extend(part.failures[:max(0, room - len(total.failures))])
+    total.skips.extend(part.skips[:max(0, room - len(total.skips))])
+    total.removed |= part.removed
+    total.cancelled = total.cancelled or part.cancelled
+    total.journal_error = total.journal_error or part.journal_error
+    total.elapsed += part.elapsed
+
+
 def verify_and_delete(plan: Sequence[PlanItem], *, protection=None, deep: bool = True,
                       cancel: Optional[CancelToken] = None,
                       report: ProgressCb = None,
                       algo: str = DEFAULT_HASH_ALGO,
-                      method: str = "permanent",
+                      method: str = "trash",
                       journal: Optional[DeletionJournal] = None,
                       rules: Optional[ProtectionRules] = None,
                       owner_hwnd: Optional[int] = None) -> DeleteRun:
-    """검증 직후 곧바로 삭제까지 수행한다.
+    """그룹마다 검증한 뒤 **바로** 그 그룹을 지운다.
 
-    확인 대화상자를 검증보다 앞에 두어, 검증과 삭제 사이에 사용자 입력
-    (긴 대기)이 끼어들지 않게 한다. 검증에서 보류된 그룹은 삭제하지 않고,
-    삭제할 때도 그룹마다 유지 파일을 한 번 더 확인한다.
+    전체를 먼저 검증하고 나중에 지우면, 앞 그룹은 검증과 삭제 사이에 다른
+    그룹을 모두 검증하는 시간만큼 틈이 생긴다. 그룹 단위로 묶어 이 틈을
+    그룹 하나를 검증하는 시간으로 줄인다. 삭제 직전에는 검증 때 남긴 유지
+    파일·대상의 상태(크기·수정 시간·파일 번호)를 다시 대조한다.
+
+    확인 대화상자는 호출측이 이 함수보다 앞에 둔다. 기본은 휴지통이다.
     """
-    verify = verify_items(plan, deep=deep, cancel=cancel, report=report,
-                          algo=algo, rules=rules)
-    if verify.cancelled:
-        return DeleteRun(verify, DeleteResult(method=method))
-    if cancel is not None and cancel.cancelled:
-        delete = DeleteResult(method=method)
-        delete.cancelled = True
-        return DeleteRun(verify, delete)
-    if not verify.ok:
-        return DeleteRun(verify, DeleteResult(method=method))
-    delete = delete_files(verify.ok, protection=protection, cancel=cancel, report=report,
-                          keepers=verify.keepers, method=method,
-                          journal=journal, owner_hwnd=owner_hwnd)
+    if method not in DELETE_METHODS:
+        raise ValueError(f"알 수 없는 삭제 방식: {method}")
+    emit = _Throttle(report).emit
+    groups: Dict[int, List[PlanItem]] = {}
+    for it in plan:
+        groups.setdefault(it.cluster_id, []).append(it)
+
+    verify = VerifyResult()
+    delete = DeleteResult(method=method)
+    total = len(plan)
+    checked = 0
+
+    def message() -> str:
+        return (f"삭제 {delete.deleted:,} · 보류 {delete.skipped:,} · "
+                f"실패 {delete.failed:,}")
+
+    for group in groups.values():
+        if cancel is not None and cancel.cancelled:
+            delete.cancelled = True
+            break
+        if journal is not None and journal.write_error:
+            delete.journal_error = journal.write_error
+            break
+        base = checked
+        part = verify_items(
+            group, deep=deep, cancel=cancel, algo=algo, rules=rules,
+            report=(lambda p: emit("verify_delete", base + p.done, total,
+                                   message())) if report else None)
+        _merge_verify(verify, part)
+        checked += len(group)
+        if part.cancelled:
+            break
+        if part.ok:
+            _merge_delete(delete, delete_files(
+                part.ok, protection=protection, cancel=cancel,
+                keepers=part.keepers, stamps=part.stamps, method=method,
+                journal=journal, owner_hwnd=owner_hwnd))
+        emit("verify_delete", checked, total, message())
+        if delete.cancelled or delete.journal_error:
+            break
+
+    emit("verify_delete", checked, total, message(), force=True)
+    if journal is not None and journal.write_error and not delete.journal_error:
+        delete.journal_error = journal.write_error
     return DeleteRun(verify, delete)
 
 

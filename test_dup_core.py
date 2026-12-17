@@ -411,7 +411,7 @@ class TestDelete(TempDirTestCase):
         os.chmod(path, stat.S_IREAD)
         item = core.PlanItem(path, 4, 0, 0, 1, "", False)
 
-        res = core.delete_files([item])
+        res = core.delete_files([item], method="permanent")
 
         self.assertEqual(res.deleted, 1)
         self.assertEqual(res.failed, 0)
@@ -420,7 +420,7 @@ class TestDelete(TempDirTestCase):
     def test_delete_reports_missing_file(self) -> None:
         item = core.PlanItem(os.path.join(self.root, "nope.bin"),
                              1, 0, 0, 1, "", False)
-        res = core.delete_files([item])
+        res = core.delete_files([item], method="permanent")
         self.assertEqual(res.deleted, 0)
         self.assertEqual(res.skipped, 1)
         self.assertEqual(res.failed, 0)
@@ -436,7 +436,7 @@ class TestDelete(TempDirTestCase):
         with open(paths[0], "ab") as f:      # 검증 이후 크기/시간 변경
             f.write(b"x")
 
-        res = core.delete_files(items)
+        res = core.delete_files(items, method="permanent")
 
         self.assertEqual(res.deleted, 1)
         self.assertEqual(res.skipped, 1)
@@ -447,7 +447,7 @@ class TestDelete(TempDirTestCase):
         files = self.make_dupset()
         find = core.find_duplicates(self.root)
 
-        run = core.verify_and_delete(find.plan, deep=True)
+        run = core.verify_and_delete(find.plan, deep=True, method="permanent")
 
         self.assertEqual(run.delete.deleted, 2)
         self.assertEqual(run.delete.skipped, 0)
@@ -462,7 +462,7 @@ class TestDelete(TempDirTestCase):
         find = core.find_duplicates(self.root)
         os.remove(files["keep"])
 
-        run = core.verify_and_delete(find.plan, deep=True)
+        run = core.verify_and_delete(find.plan, deep=True, method="permanent")
 
         self.assertEqual(run.delete.deleted, 0)
         self.assertEqual(len(run.verify.blocked), 1)
@@ -474,7 +474,7 @@ class TestDelete(TempDirTestCase):
         token = core.CancelToken()
         token.cancel()
         items = [core.PlanItem(p, 1, 0, 0, 1, "", False) for p in paths]
-        res = core.delete_files(items, cancel=token)
+        res = core.delete_files(items, cancel=token, method="permanent")
         self.assertTrue(res.cancelled)
         self.assertEqual(res.attempted, 0)
         self.assertTrue(all(os.path.exists(p) for p in paths))
@@ -654,7 +654,7 @@ class TestCompareFolders(TempDirTestCase):
         drop = self.write("B/k.txt", b"payload", 2000)
 
         res = core.compare_folders(self.a, self.b)
-        run = core.verify_and_delete(res.plan)
+        run = core.verify_and_delete(res.plan, method="permanent")
 
         self.assertEqual(run.delete.deleted, 1)
         self.assertTrue(os.path.exists(keep))
@@ -869,7 +869,7 @@ class TestKeeperRecheck(TempDirTestCase):
     def test_group_is_kept_when_keeper_disappears_after_verify(self) -> None:
         files, verify = self._verified()
         os.remove(files["keep"])           # 다른 프로그램·동기화가 지움
-        res = core.delete_files(verify.ok, keepers=verify.keepers)
+        res = core.delete_files(verify.ok, keepers=verify.keepers, method="permanent")
         self.assertEqual(res.deleted, 0)
         self.assertEqual(res.skipped, 2)
         self.assertTrue(os.path.exists(files["a"]))
@@ -879,7 +879,7 @@ class TestKeeperRecheck(TempDirTestCase):
         files, verify = self._verified()
         with open(files["keep"], "ab") as f:
             f.write(b"!")
-        res = core.delete_files(verify.ok, keepers=verify.keepers)
+        res = core.delete_files(verify.ok, keepers=verify.keepers, method="permanent")
         self.assertEqual(res.deleted, 0)
         self.assertTrue(all("유지 파일" in reason for _p, reason in res.skips))
 
@@ -903,7 +903,7 @@ class TestJournal(TempDirTestCase):
         log_dir = os.path.join(self.root, "logs")
         with core.DeletionJournal(log_dir) as journal:
             res = core.delete_files(verify.ok, keepers=verify.keepers,
-                                    journal=journal)
+                                    journal=journal, method="permanent")
         self.assertEqual((res.deleted, res.skipped), (1, 1))
         rows = self._rows(journal.path)
         self.assertEqual(list(rows[0].keys()), core.JOURNAL_FIELDS)
@@ -981,7 +981,7 @@ class TestReviewFollowUps(TempDirTestCase):
                    2: core.KeeperStamp(paths[2], 1, 0)}
         journal = core.DeletionJournal(os.path.join(self.root, "logs"))
         journal._file.close()                  # 쓰기 실패 흉내
-        res = core.delete_files(items, keepers=keepers, journal=journal)
+        res = core.delete_files(items, keepers=keepers, journal=journal, method="permanent")
         journal.close()
         self.assertTrue(res.journal_error)
         self.assertEqual(res.deleted, 1)        # 첫 그룹만 처리하고 멈춤
