@@ -18,6 +18,10 @@ SESSIONS_DIR = "sessions"            # 검사마다 <id>.json 하나
 DB_NAME = "hashes.db"
 HISTORY_DAYS = 90            # 이 기간 동안 다시 보지 않은 파일의 기록은 지운다
 _TOUCH_INTERVAL = 86400      # 마지막 사용 시각은 하루에 한 번만 갱신
+# SSD에서 작은 파일 부분 해시를 동시에 몇 개 열지. 파일 하나 여는 대기 시간
+# (보안 프로그램 검사 등)이 길어서 여러 개를 함께 열면 빨라진다. HDD나
+# 종류를 모르는 디스크는 1(지금처럼 하나씩)로 둔다. 벤치마크 근거는 CHANGELOG.
+SSD_READERS = 6
 
 
 def root_ids(roots):
@@ -142,22 +146,63 @@ def clear_history(directory=None):
     return failed
 
 
+def _open_volume(real):
+    """경로가 있는 볼륨을 권한 없이(조회 전용) 연다. 실패하면 None."""
+    import ctypes.wintypes as w
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    volume = ctypes.create_unicode_buffer(1024)
+    guid = ctypes.create_unicode_buffer(1024)
+    if not k.GetVolumePathNameW(real, volume, len(volume)) or not k.GetVolumeNameForVolumeMountPointW(volume, guid, len(guid)):
+        return None
+    k.CreateFileW.restype = w.HANDLE
+    h = k.CreateFileW(guid.value.rstrip("\\"), 0, 7, None, 3, 0, None)
+    if h is None or h == w.HANDLE(-1).value:
+        return None
+    return k, w, h
+
+
+def seek_penalty(path):
+    """HDD처럼 탐색 비용이 있으면 True, SSD면 False, 모르면 None."""
+    if os.name != "nt":
+        return None
+    try:
+        opened = _open_volume(os.path.realpath(path))
+    except (OSError, ValueError):
+        return None
+    if opened is None:
+        return None
+    k, w, h = opened
+    try:
+        # STORAGE_PROPERTY_QUERY{StorageDeviceSeekPenaltyProperty(7), 표준 조회(0)}
+        query = (w.DWORD * 3)(7, 0, 0)
+        # DEVICE_SEEK_PENALTY_DESCRIPTOR{Version, Size, IncursSeekPenalty}
+        out = (w.DWORD * 3)()
+        count = w.DWORD()
+        if not k.DeviceIoControl(w.HANDLE(h), 0x2D1400, query, ctypes.sizeof(query),
+                                 out, ctypes.sizeof(out), ctypes.byref(count), None):
+            return None
+        if count.value < 9:
+            return None
+        return bool(out[2] & 0xFF)
+    finally:
+        k.CloseHandle(w.HANDLE(h))
+
+
+def disk_readers(path):
+    """이 경로의 디스크에서 작은 파일을 동시에 몇 개 열지. SSD일 때만 여러 개."""
+    return SSD_READERS if seek_penalty(path) is False else 1
+
+
 def disk_key(path):
     """Map a local Windows volume to its physical disk. Fall back to volume."""
     real = os.path.realpath(path)
     fallback = ("volume", os.stat(real).st_dev)
     if os.name != "nt":
         return fallback
-    import ctypes.wintypes as w
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    volume = ctypes.create_unicode_buffer(1024)
-    guid = ctypes.create_unicode_buffer(1024)
-    if not k.GetVolumePathNameW(real, volume, len(volume)) or not k.GetVolumeNameForVolumeMountPointW(volume, guid, len(guid)):
+    opened = _open_volume(real)
+    if opened is None:
         return fallback
-    k.CreateFileW.restype = w.HANDLE
-    h = k.CreateFileW(guid.value.rstrip("\\"), 0, 7, None, 3, 0, None)
-    if h == w.HANDLE(-1).value:
-        return fallback
+    k, w, h = opened
     try:
         data = (w.DWORD * 3)()
         count = w.DWORD()
@@ -185,6 +230,10 @@ class Cache:
 
     def __init__(self, roots, directory=None):
         self.devices = [_safe_disk_key(i, p) for i, p in enumerate(roots)]
+        # 장치마다 작은 파일을 동시에 몇 개 열지. 같은 장치면 같은 값이다.
+        self.readers = {}
+        for device, root in zip(self.devices, roots):
+            self.readers.setdefault(device, disk_readers(root))
         self.lock = threading.Lock()
         self.hits = self.writes = 0
         self.error = ""

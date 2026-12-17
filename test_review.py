@@ -1,3 +1,4 @@
+import gc
 import tkinter as tk
 import unittest
 from unittest.mock import patch, MagicMock
@@ -22,6 +23,10 @@ class Review(unittest.TestCase):
         for timer in self.root.tk.splitlist(self.root.tk.call("after", "info")):
             self.root.after_cancel(timer)
         self.root.destroy()
+        # 닫은 화면 객체를 메인 스레드에서 정리한다. 남겨 두면 나중 테스트의
+        # 작업 스레드가 정리하다가 Tcl이 멈춘다.
+        self.app = self.root = None
+        gc.collect()
 
     def test_filter(self):
         a = self.app

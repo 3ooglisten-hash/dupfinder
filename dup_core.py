@@ -1021,42 +1021,61 @@ def _parallel_clusters(groups, *, cancel, report, algo, cache=None):
 
         progress = [0] * len(jobs)
         totals = list(map(len, jobs.values()))
-        def read(pair):
-            index, batch = pair
+        readers = getattr(cache, "readers", None) or {}
+
+        def one(index, size_of_batch, entry, cached):
+            """파일 하나를 해시해 (키, 항목)을 돌려준다. 실패나 중단이면 None."""
             nonlocal done
-            records = []
-            for entry, cached in batch:
-                if cancel and cancel.cancelled:
-                    break
-                try:
-                    if cache and phase == "partial":
-                        small = entry.size <= 2 * CHUNK_SIZE
-                        digest = cache.digest(entry, algo, not small,
-                            lambda: partial_digest(entry.path, entry.size, algo)[0])
-                        cached = digest if small else None
-                    elif cache:
-                        digest = cached or cache.digest(entry, algo, False,
-                            lambda: full_digest(entry.path, algo, cancel))
-                    elif phase == "partial":
-                        digest, whole = partial_digest(entry.path, entry.size, algo)
-                        cached = digest if whole else None
-                    else:
-                        digest = cached or full_digest(entry.path, algo)
-                    records.append(((entry.size, digest), (entry, cached)))
-                except OSError as exc:
-                    with lock:
-                        errors.append((entry.path, f"{phase} 해시 실패: {exc}"))
+            if cancel and cancel.cancelled:
+                return None
+            record = None
+            try:
+                if cache and phase == "partial":
+                    small = entry.size <= 2 * CHUNK_SIZE
+                    digest = cache.digest(entry, algo, not small,
+                        lambda: partial_digest(entry.path, entry.size, algo)[0])
+                    cached = digest if small else None
+                elif cache:
+                    digest = cached or cache.digest(entry, algo, False,
+                        lambda: full_digest(entry.path, algo, cancel))
+                elif phase == "partial":
+                    digest, whole = partial_digest(entry.path, entry.size, algo)
+                    cached = digest if whole else None
+                else:
+                    digest = cached or full_digest(entry.path, algo)
+                record = ((entry.size, digest), (entry, cached))
+            except OSError as exc:
                 with lock:
-                    done += 1
-                    progress[index] += 1
-                    if report and (done == 1 or done % 32 == 0 or progress[index] == len(batch)):
-                        detail = "  ·  ".join(f"장치 {i+1} {n:,}/{totals[i]:,}" for i,n in enumerate(progress[:4]))
-                        emit(phase, done, total, detail)
-            return records
+                    errors.append((entry.path, f"{phase} 해시 실패: {exc}"))
+            with lock:
+                done += 1
+                progress[index] += 1
+                if report and (done == 1 or done % 32 == 0 or progress[index] == size_of_batch):
+                    detail = "  ·  ".join(f"장치 {i+1} {n:,}/{totals[i]:,}" for i,n in enumerate(progress[:4]))
+                    emit(phase, done, total, detail)
+            return record
+
+        def read(pair):
+            index, (device, batch) = pair
+            # 부분 해시는 파일마다 최대 2MB만 읽어 여는 대기 시간이 대부분이다.
+            # SSD면 여러 개를 함께 연다. 전체 해시(큰 파일)와 HDD는 하나씩.
+            lanes = readers.get(device, 1) if phase == "partial" else 1
+            if lanes <= 1 or len(batch) < 2:
+                records = []
+                for entry, cached in batch:
+                    if cancel and cancel.cancelled:
+                        break
+                    record = one(index, len(batch), entry, cached)
+                    if record:
+                        records.append(record)
+                return records
+            with ThreadPoolExecutor(max_workers=min(lanes, len(batch))) as lane_pool:
+                results = lane_pool.map(lambda item: one(index, len(batch), *item), batch)
+                return [record for record in results if record]
 
         merged = {}
         with ThreadPoolExecutor(max_workers=4) as pool:
-            for records in pool.map(read, enumerate(jobs.values())):
+            for records in pool.map(read, enumerate(jobs.items())):
                 for key, item in records:
                     merged.setdefault(key, []).append(item)
         emit(phase, done, total, force=True)
