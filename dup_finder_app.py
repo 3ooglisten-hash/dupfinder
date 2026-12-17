@@ -38,7 +38,7 @@ POLL_INTERVAL_MS = 60              # 큐 폴링 주기
 MAX_LOG_LINES = 2000               # 로그 위젯 최대 줄 수
 FAILURE_LOG_PREVIEW = 20           # 실패 항목을 로그에 몇 개까지 보여줄지
 EMPTY_DIR_LOG_PREVIEW = 50
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 
 # --- 디자인 토큰 ------------------------------------------------------
 # UI는 Pretendard 4가지 굵기(Regular/Medium/SemiBold/Bold)로 구성하고,
@@ -3451,6 +3451,11 @@ def _fmt_time(ts: float) -> str:
 
 
 def main() -> None:
+    # 배포용 EXE 점검(GitHub Actions). 화면을 띄우지 않고 결과 코드로 끝낸다.
+    if "--self-test" in sys.argv:
+        import selftest
+        sys.exit(selftest.run(selftest.report_arg(sys.argv)))
+
     # Windows 고해상도 화면에서 글자가 흐려지지 않게 (실패해도 무해)
     if sys.platform == "win32":
         try:

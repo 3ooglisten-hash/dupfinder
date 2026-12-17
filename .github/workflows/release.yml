@@ -1,0 +1,55 @@
+# 버전 태그(v2.3.1 등)를 올리면: 버전 확인 → 테스트 → EXE 빌드 → EXE 점검
+# → zip·체크섬 → 초안(draft) 릴리스. 어느 단계든 실패하면 릴리스를 만들지 않는다.
+# 초안을 확인한 뒤 GitHub에서 '릴리스 공개'를 누르면 배포된다.
+name: 릴리스
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write            # 릴리스 만들기
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 태그와 VERSION 파일 비교
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          if ($env:TAG -ne "v$ver") { throw "태그($env:TAG)와 VERSION 파일(v$ver)이 다릅니다." }
+
+      - name: 빌드 도구 설치
+        run: python -m pip install -r requirements-build.txt
+
+      - name: 테스트
+        run: python -m unittest discover -p "test_*.py"
+
+      - name: EXE 빌드 · 점검 · 압축
+        run: python build_exe.py
+
+      - name: 릴리스 노트
+        run: python build_exe.py --notes dist/release-notes.md
+
+      - name: 초안 릴리스 만들기
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $files = Get-ChildItem dist -File | Where-Object { $_.Name -like "*.zip" -or $_.Name -like "*.sha256" } | ForEach-Object { $_.FullName }
+          gh release create $env:TAG --draft --verify-tag --title $env:TAG --notes-file dist/release-notes.md @files

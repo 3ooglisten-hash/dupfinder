@@ -1,4 +1,8 @@
-# 중복 파일 정리 v2.3.0
+# 중복 파일 정리 v2.3.1
+
+## v2.3.1에서 달라진 점
+
+- **Python 없이 실행하는 EXE**: 릴리스에서 `DupFinder-v2.3.1-windows-x64.zip`을 받아 풀고 `DupFinder.exe`를 실행하면 됩니다. 배포는 GitHub Actions가 테스트·빌드·점검을 거쳐 자동으로 만듭니다.
 
 ## v2.3.0에서 달라진 점
 
@@ -37,15 +41,25 @@
 | `scan_state.py` | 검사 기록(해시 캐시), 중단 검사 이어하기, 원본 보호, 물리 디스크 구분 |
 | `test_dup_core.py` | 단위 테스트 (해시 오탐 방지, 그룹 보류, 하드링크, CSV 재검증, 읽기전용 삭제, 취소 등) |
 | `benchmark.py` | 실제 디스크 벤치마크(읽기만 함). 결과를 `bench-results`에 남김 |
+| `selftest.py` | 배포용 EXE 점검 모드(`--self-test`). 임시 폴더에서 화면·글꼴·검사·격리·복원 확인 |
+| `build_exe.py`, `dupfinder.spec` | 배포용 EXE 빌드(PyInstaller 폴더형) → 점검 → zip·체크섬 |
+| `.github/workflows/` | `test.yml`: 푸시·PR마다 테스트. `release.yml`: 버전 태그를 올리면 EXE 초안 릴리스 |
 | `test_parallel.py` 외 | 병렬 통합 검사, 검사 기록, 원본 보호, 결과 페이지·선택·필터, 이어하기 테스트 |
 | `fonts/` | UI 글꼴 Pretendard Regular/Medium/SemiBold/Bold와 라이선스. 실행 시 현재 프로세스에만 등록 |
 | `실행.bat` | 더블클릭 실행용 런처 (Python 자동 탐색) |
-| `VERSION` | 릴리스 버전 (`2.3.0`) |
+| `VERSION` | 릴리스 버전 (`2.3.1`) |
 | `CHANGELOG.md` | 버전별 변경 기록 |
 
 ## 실행
 
-### 가장 간단한 방법 (Windows)
+### EXE로 실행 (Python 없이)
+
+[릴리스](https://github.com/3ooglisten-hash/dupfinder/releases)에서
+`DupFinder-v<버전>-windows-x64.zip`을 받아 풀고 `DupFinder\DupFinder.exe`를
+실행합니다. 코드 서명을 하지 않아 처음에 "Windows의 PC 보호" 창이 뜨면
+**추가 정보 → 실행**을 누르세요.
+
+### 가장 간단한 방법 (Windows, Python 설치됨)
 
 `실행.bat` 을 **더블클릭**하면 됩니다. `py` → `python` 순서로 실제
 동작하는 인터프리터를 찾아 실행하고, 실패하면 창을 닫지 않고 오류를
@@ -61,6 +75,23 @@ python dup_finder_app.py
 콘솔 창 없이 실행하려면 `pythonw dup_finder_app.py`.
 
 화면의 파일 크기는 KB/MB/GB로 표시하고, CSV에는 정확한 바이트 값을 저장합니다.
+
+### 배포용 EXE 만들기
+
+```powershell
+py -m pip install -r requirements-build.txt
+py build_exe.py
+```
+
+`dist\DupFinder`(실행 폴더)와 `dist\DupFinder-v<버전>-windows-x64.zip`,
+체크섬 파일이 생깁니다. 빌드한 EXE를 `--self-test`로 실행해 점검까지 한 뒤
+압축합니다.
+
+**배포 순서**: `VERSION`·`APP_VERSION`·CHANGELOG의 버전을 올리고 main에
+병합한 뒤 `git tag v<버전>` → `git push origin v<버전>`. GitHub Actions가
+테스트·빌드·점검을 거쳐 **초안 릴리스**를 만들고, CHANGELOG의 그 버전 항목을
+릴리스 노트로 씁니다. 초안을 확인하고 공개하면 배포됩니다. 태그와 `VERSION`
+파일이 다르거나 어느 단계든 실패하면 릴리스를 만들지 않습니다.
 
 ### 확인된 환경
 
