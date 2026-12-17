@@ -21,6 +21,11 @@ def recover(raw):
     job = dict(raw)
     if job.get("identities") != state.root_ids(job["roots"]):
         raise ValueError("장치나 폴더가 바뀌었거나 식별 정보가 없습니다.")
+    # 예전 형식(정밀 검사·제외 폴더가 생기기 전)에는 둘 다 없다. 새 형식인데
+    # 제외 폴더가 빠졌다면 손상이므로, 빈 목록으로 채워 검사 범위를 넓히지 않는다.
+    legacy = "precise" not in job and "excluded_dirs" not in job
+    if not legacy and "excluded_dirs" not in job:
+        raise ValueError("제외 폴더 설정이 없습니다.")
     if not paths(job.get("excluded_dirs", [])) or not isinstance(job.get("excluded", ""), str):
         raise ValueError("제외 설정을 확인할 수 없습니다.")
     for name, default in (("protect", True), ("combined", False), ("precise", True)):
@@ -80,16 +85,29 @@ def quarantine(item, journal, keeper, protection):
             return "격리 폴더가 링크이거나 다른 장치입니다"
         slot = folder / uuid.uuid4().hex
         slot.mkdir()
-        target = slot / source.name
+    except OSError as exc:
+        return str(exc)
+    target = slot / source.name
+    try:
         journal.record(item, "격리 예정", "quarantine", keeper, str(target))
         if journal.write_error:
-            return "격리 경로 기록 실패"
+            return _discard(slot, "격리 경로 기록 실패")
         if target.exists() or target.is_symlink():
-            return "이미 있는 경로"
+            return _discard(slot, "이미 있는 경로")
         source.rename(target)
         return ""
     except OSError as exc:
-        return str(exc)
+        return _discard(slot, str(exc))
+
+
+def _discard(slot, reason):
+    """옮기지 못했으면 만든 빈 칸(과 비게 된 격리 폴더)을 지운다. 비어 있을 때만."""
+    for folder in (slot, slot.parent):
+        try:
+            folder.rmdir()
+        except OSError:
+            break
+    return reason
 
 
 def totals(plan, picked):

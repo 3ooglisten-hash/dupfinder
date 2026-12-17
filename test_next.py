@@ -1,4 +1,5 @@
 import gc
+import json
 import os
 import tempfile
 import threading
@@ -134,6 +135,99 @@ class Next(unittest.TestCase):
             self.assertEqual(state.pending(),job)
             state.finish('new')
             self.assertIsNone(state.pending())
+
+    def _full_job(self):
+        roots = [str(self.root)]
+        return dict(id='job1', roots=roots, identities=state.root_ids(roots),
+                    combined=False, protect=True, precise=False, excluded='.tmp',
+                    excluded_dirs=[str(self.root / 'skip')])
+
+    def test_damaged_types_use_backup(self):
+        """항목이 빠지거나 자료형이 깨지면, 온전한 백업으로 이어한다."""
+        def no_dirs(job):
+            del job['excluded_dirs']
+        def roots_str(job):
+            job['roots'] = job['roots'][0]
+        def flag_str(job):
+            job['protect'] = 'yes'
+        with patch.object(state, 'BASE', self.base), \
+                patch.object(state, 'SESSION', self.base / 'legacy.json'):
+            for damage in (no_dirs, roots_str, flag_str):
+                job = self._full_job()
+                state.checkpoint(job)
+                broken = dict(job)
+                damage(broken)
+                state._session_path('job1').write_text(json.dumps(broken), encoding='utf8')
+                self.assertEqual(state.pending(), job, damage.__name__)
+                self.assertEqual(nf.recover(state.pending())['excluded_dirs'],
+                                 job['excluded_dirs'])
+                state.finish('job1')
+
+    def test_recover_refuses_new_format_without_exclusions(self):
+        job = self._full_job()
+        del job['excluded_dirs']
+        with self.assertRaises(ValueError):
+            nf.recover(job)
+        legacy = self._full_job()
+        del legacy['excluded_dirs'], legacy['precise']
+        self.assertEqual(nf.recover(legacy)['excluded_dirs'], [])
+
+    def test_resume_precise_only_for_that_scan(self):
+        """예전 기록을 이어해도 정밀 검사 설정이 저장되어 남지 않는다."""
+        import tkinter as tk
+        import dup_finder_app as gui
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(gc.collect)
+
+        def jobs_of(started):
+            return [c.cell_contents for c in started[0].__closure__
+                    if isinstance(c.cell_contents, dict) and 'precise' in c.cell_contents]
+        try:
+            with patch.object(state, 'BASE', self.base), \
+                    patch.object(gui.messagebox, 'showwarning', side_effect=AssertionError), \
+                    patch.object(gui.messagebox, 'showinfo', side_effect=AssertionError):
+                a = gui.DupFinderApp(root)
+                a.precise.set(False)
+                legacy = self._full_job()
+                del legacy['precise'], legacy['excluded_dirs']   # 예전 형식 → 정밀 검사
+                legacy['protect'] = False   # 폴더 하나만 보호하면 지울 게 없어 경고가 뜬다
+                started = []
+                with patch.object(a, '_start_task', lambda *x, **k: started.append(x[1])):
+                    a._resume(legacy)
+                self.assertFalse(a.precise.get())
+                prefs = json.loads((self.base / 'preferences.json').read_text('utf8'))
+                self.assertIs(prefs['precise'], False)
+                self.assertIs(jobs_of(started)[0]['precise'], True)
+                # 다음 일반 검사는 체크박스 값을 따른다.
+                started.clear()
+                with patch.object(a, '_start_task', lambda *x, **k: started.append(x[1])):
+                    a.on_find()
+                self.assertIs(jobs_of(started)[0]['precise'], False)
+        finally:
+            for timer in root.tk.splitlist(root.tk.call('after', 'info')):
+                try:
+                    root.after_cancel(str(timer))
+                except (TypeError, tk.TclError):
+                    pass
+            root.destroy()
+
+    def test_quarantine_failure_leaves_no_empty_folder(self):
+        with core.DeletionJournal(str(self.base / 'logs')) as journal:
+            with patch.object(Path, 'rename', side_effect=OSError('locked')):
+                result = core.verify_and_delete(self.plan, method='quarantine', journal=journal)
+        self.assertEqual(result.delete.failed, 1)
+        self.assertFalse((self.root / nf.VAULT).exists())
+
+    def test_quarantine_progress_says_quarantine(self):
+        seen = []
+        with core.DeletionJournal(str(self.base / 'logs')) as journal:
+            core.verify_and_delete(self.plan, method='quarantine', journal=journal,
+                                   report=lambda p: seen.append(p.message))
+        self.assertTrue(seen)
+        self.assertFalse([m for m in seen if '삭제' in m])
+        self.assertTrue(any(m.startswith('격리') for m in seen))
+        self.assertEqual(core.action_word('trash'), '삭제')
 
     def test_image_zoom(self):
         try:

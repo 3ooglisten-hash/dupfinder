@@ -38,7 +38,7 @@ POLL_INTERVAL_MS = 60              # 큐 폴링 주기
 MAX_LOG_LINES = 2000               # 로그 위젯 최대 줄 수
 FAILURE_LOG_PREVIEW = 20           # 실패 항목을 로그에 몇 개까지 보여줄지
 EMPTY_DIR_LOG_PREVIEW = 50
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 # --- 디자인 토큰 ------------------------------------------------------
 # UI는 Pretendard 4가지 굵기(Regular/Medium/SemiBold/Bold)로 구성하고,
@@ -384,6 +384,8 @@ class DupFinderApp:
         self.precise = tk.BooleanVar(value=False)
         self.exclusions = []
         self._resume_id = None                             # 이어하기 중인 검사 ID
+        self._resume_precise = None                        # 이어하는 검사에만 쓰는 정밀 검사 여부
+        self._delete_action = "삭제"                       # 진행 표시에 쓰는 말(삭제/격리)
         self.status_var = tk.StringVar(value="대기 중")
         self.delete_only_var = tk.BooleanVar(value=False)
 
@@ -2354,12 +2356,13 @@ class DupFinderApp:
             pct = p.done / p.total * 100
             extra = f" · {p.message}" if p.message else ""
             label = self._task_label
+            action = self._delete_action
             if p.phase == "verify":
-                label = "삭제 전 검증"
+                label = f"{action} 전 검증"
             elif p.phase == "delete":
-                label = "파일 삭제"
+                label = f"파일 {action}"
             elif p.phase == "verify_delete":
-                label = "검증 후 삭제"
+                label = f"검증 후 {action}"
             self._set_progress_value(pct)
             self._set_loading_progress(pct)
             self.status_var.set(
@@ -2452,7 +2455,12 @@ class DupFinderApp:
         except (OSError, ValueError, KeyError) as exc:
             messagebox.showwarning("이어하기", f"기존 폴더를 확인하세요. {exc}", parent=self.root)
             return
-        self.precise.set(job["precise"])
+        # 이어하는 검사의 정밀 검사 여부는 그 검사에만 쓴다. 체크박스(=저장되는
+        # 사용자 설정)는 건드리지 않아, 예전 기록을 이어한 뒤에도 다음 검사들이
+        # 계속 캐시를 무시하는 일이 없게 한다.
+        self._resume_precise = job["precise"]
+        if job["precise"] and not self.precise.get():
+            self._log("[참고] 이어하는 검사는 정밀 검사로 진행합니다(이번 검사에만 적용).")
         self.set_exclusions(job.get("excluded_dirs", []))
         self._resume_id = job.get("id")
         self._set_folder(job["roots"][0])
@@ -2466,6 +2474,7 @@ class DupFinderApp:
     def on_find(self) -> None:
         # 이어하기로 시작했으면 같은 ID를 써서 그 기록을 이어 쓰고 끝나면 지운다.
         resume_id, self._resume_id = self._resume_id, None
+        resume_precise, self._resume_precise = self._resume_precise, None
         root_dir = self._require_dir()
         if root_dir is None:
             return
@@ -2495,7 +2504,8 @@ class DupFinderApp:
             messagebox.showwarning("제외 폴더", "검사 대상이 제외 폴더에 포함되어 있습니다.",parent=self.root)
             return
         self.save_preferences()
-        job = dict(precise=self.precise.get(), excluded_dirs=list(self.exclusions), roots=roots, combined=combined, protect=self._protect.get(),
+        precise = self.precise.get() if resume_precise is None else resume_precise
+        job = dict(precise=precise, excluded_dirs=list(self.exclusions), roots=roots, combined=combined, protect=self._protect.get(),
                    excluded=self.excluded_exts_var.get(),
                    id=resume_id or os.urandom(12).hex())
         try:
@@ -3060,10 +3070,11 @@ class DupFinderApp:
         targets = [it for it in chosen if not it.keep]
         if not targets:
             messagebox.showinfo(
-                "알림", "삭제할 파일이 없습니다.", parent=self.root)
+                "알림", "처리할 파일이 없습니다.", parent=self.root)
             return
         deep = True
         method = "quarantine" if quarantine else ("trash" if self.use_trash_var.get() else "permanent")
+        action = core.action_word(method)
         # 작업 중 화면 조작과 분리하기 위해 항목까지 복사해서 넘긴다.
         try:
             snapshot = [dataclasses.replace(it) for it in state.deletion_plan(chosen, self._guard)]
@@ -3109,7 +3120,7 @@ class DupFinderApp:
         )
         if not messagebox.askyesno(
                 title, msg, icon="warning", parent=self.root):
-            self._log("사용자가 삭제를 취소했습니다.")
+            self._log(f"사용자가 {action}를 취소했습니다.")
             return
 
         self._log(
@@ -3132,16 +3143,17 @@ class DupFinderApp:
             run.journal_path = journal.path
             return run
 
+        self._delete_action = action
         self._start_task("사본 격리" if quarantine else "중복 파일 삭제", worker,
                          on_message=self._on_task_message,
                          on_done=self._after_delete_run)
 
     def _after_delete_run(self, run: core.DeleteRun) -> None:
         vr, dr = run.verify, run.delete
-        action = "격리" if dr.method == "quarantine" else "삭제"
+        action = core.action_word(dr.method)
 
         self._log(
-            f"검증 결과: 삭제 가능 {len(vr.ok):,}개, 그룹 보류 {len(vr.blocked):,}개"
+            f"검증 결과: {action} 가능 {len(vr.ok):,}개, 그룹 보류 {len(vr.blocked):,}개"
             f"(대상 {vr.blocked_targets:,}개), 누락 {len(vr.missing):,}개, "
             f"변경 {len(vr.changed):,}개, 하드링크 {len(vr.links):,}개, "
             f"읽기 오류 {len(vr.errors):,}개")
@@ -3165,16 +3177,16 @@ class DupFinderApp:
         if vr.cancelled:
             dr.cancelled = True
         if vr.cancelled and not dr.attempted and not dr.journal_error:
-            self._log("검증이 취소되었습니다 - 아무것도 삭제하지 않았습니다.")
+            self._log(f"검증이 취소되었습니다 - 아무것도 {action}하지 않았습니다.")
             self.status_var.set("검증 취소됨")
             return
 
         if not vr.ok and not dr.cancelled and not dr.journal_error:
-            self._log("검증을 통과한 삭제 대상이 없습니다.")
-            self.status_var.set("삭제 보류 (검증 실패)")
+            self._log(f"검증을 통과한 {action} 대상이 없습니다.")
+            self.status_var.set(f"{action} 보류 (검증 실패)")
             messagebox.showwarning(
-                "삭제 보류",
-                "검증을 통과한 파일이 없어 아무것도 삭제하지 않았습니다.\n"
+                f"{action} 보류",
+                f"검증을 통과한 파일이 없어 아무것도 {action}하지 않았습니다.\n"
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"
                 f"대상 누락 {len(vr.missing):,} / 변경 {len(vr.changed):,} / "
                 f"하드링크 {len(vr.links):,} / 오류 {len(vr.errors):,} / "
@@ -3183,8 +3195,8 @@ class DupFinderApp:
             return
 
         if dr.cancelled and not dr.attempted and not dr.journal_error:
-            self._log("중지 요청으로 삭제를 시작하지 않았습니다.")
-            self.status_var.set("삭제 취소됨")
+            self._log(f"중지 요청으로 {action}를 시작하지 않았습니다.")
+            self.status_var.set(f"{action} 취소됨")
             return
 
         removed = set(dr.removed)
@@ -3202,7 +3214,7 @@ class DupFinderApp:
             self._update_summary()
             self._results_title_var.set("정리 완료")
             self._results_subtitle_var.set(
-                "삭제한 파일과 남은 유지 파일을 정리했습니다.")
+                f"{action}한 파일과 남은 유지 파일을 정리했습니다.")
             if dr.method == "quarantine":
                 done_text = f"{dr.deleted}개 격리 · 이동 경로는 상세 로그의 기록 파일 참조"
             elif dr.method == "trash":
@@ -3225,15 +3237,15 @@ class DupFinderApp:
         if dr.skips:
             self._log_failures(dr.skips, dr.skipped, "건너뜀")
         if dr.failures:
-            self._log_failures(dr.failures, dr.failed, "삭제 실패")
+            self._log_failures(dr.failures, dr.failed, f"{action} 실패")
         if run.journal_path:
-            self._log(f"삭제 기록: {run.journal_path}")
+            self._log(f"{action} 기록: {run.journal_path}")
         if dr.journal_error:
-            self._log(f"[중단] 삭제 기록을 남길 수 없어 남은 파일은 지우지 "
+            self._log(f"[중단] {action} 기록을 남길 수 없어 남은 파일은 처리하지 "
                       f"않았습니다: {dr.journal_error}")
             messagebox.showwarning(
-                "삭제 중단",
-                "삭제 기록 파일에 쓸 수 없어 중간에 멈췄습니다.\n"
+                f"{action} 중단",
+                f"{action} 기록 파일에 쓸 수 없어 중간에 멈췄습니다.\n"
                 "디스크 공간이나 백신 프로그램을 확인한 뒤 다시 시도하세요.\n\n"
                 f"{dr.journal_error}", parent=self.root)
 
@@ -3245,7 +3257,7 @@ class DupFinderApp:
 
         if dr.failed or dr.skipped or vr.blocked:
             messagebox.showwarning(
-                "삭제 결과 (일부 보류/실패)",
+                f"{action} 결과 (일부 보류/실패)",
                 f"성공 {dr.deleted:,}개 / 보류 {dr.skipped:,}개 / "
                 f"실패 {dr.failed:,}개\n"
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"

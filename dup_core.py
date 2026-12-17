@@ -1494,6 +1494,11 @@ class DeleteResult:
 DELETE_METHODS = ("trash", "permanent", "quarantine")
 _METHOD_LABELS = {"quarantine": "격리", "trash": "휴지통", "permanent": "영구 삭제"}
 
+
+def action_word(method: str) -> str:
+    """진행·결과 문구에 쓰는 동작 이름. 격리는 파일을 지우지 않으므로 '격리'."""
+    return "격리" if method == "quarantine" else "삭제"
+
 # --- 삭제 기록 --------------------------------------------------------
 
 JOURNAL_FIELDS = [
@@ -1917,7 +1922,7 @@ def verify_and_delete(plan: Sequence[PlanItem], *, protection=None, deep: bool =
     checked = 0
 
     def message() -> str:
-        return (f"삭제 {delete.deleted:,} · 보류 {delete.skipped:,} · "
+        return (f"{action_word(method)} {delete.deleted:,} · 보류 {delete.skipped:,} · "
                 f"실패 {delete.failed:,}")
 
     for group in groups.values():

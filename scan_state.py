@@ -89,6 +89,32 @@ def pending_file(path):
     return data if isinstance(data, dict) else None
 
 
+def _str_list(values, *, required=False):
+    return (isinstance(values, list) and (bool(values) or not required)
+            and all(isinstance(v, str) and v for v in values))
+
+
+def session_valid(data):
+    """새 형식 이어하기 파일이 온전한지. 항목이 있는지뿐 아니라 자료형까지 본다.
+
+    하나라도 어긋나면 sessions()가 백업(.bak)을 대신 쓴다. 제외 폴더처럼
+    빠지면 검사 범위가 넓어지는 설정이 조용히 기본값으로 바뀌지 않게 한다.
+    """
+    if not isinstance(data, dict):
+        return False
+    roots = data.get("roots")
+    ids = data.get("identities")
+    return (_str_list(roots, required=True)
+            and isinstance(ids, list) and len(ids) == len(roots)
+            and all(isinstance(i, list) and len(i) == 2
+                    and all(isinstance(n, int) and not isinstance(n, bool) for n in i)
+                    for i in ids)
+            and all(isinstance(data.get(k), bool) for k in ("combined", "protect", "precise"))
+            and isinstance(data.get("excluded"), str)
+            and _str_list(data.get("excluded_dirs"))
+            and isinstance(data.get("id"), str))
+
+
 def sessions():
     """가장 최근에 저장된 미완료 검사. 오래된 기록은 정리한다."""
     candidates = []
@@ -110,8 +136,12 @@ def sessions():
                 pass
             continue
         data = pending_file(path)
-        if path != SESSION and (not data or not {"roots","identities","combined","protect","excluded"} <= data.keys()):
-            data = pending_file(path.with_suffix(".bak")) or data
+        if path != SESSION and not session_valid(data):
+            backup = pending_file(path.with_suffix(".bak"))
+            if session_valid(backup):
+                data = backup
+            elif not data:
+                data = backup
         if data:
             candidates.append((mtime, data))
     return sorted(candidates, key=lambda c: c[0], reverse=True)
