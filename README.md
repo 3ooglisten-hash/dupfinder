@@ -1,4 +1,8 @@
-# 중복 파일 정리 v2.3.0
+# 중복 파일 정리 v2.3.1
+
+## v2.3.1에서 달라진 점
+
+- **Python 없이 실행하는 EXE**: 릴리스에서 `DupFinder-v2.3.1-windows-x64.zip`을 받아 풀고 `DupFinder.exe`를 실행하면 됩니다. 배포는 GitHub Actions가 테스트·빌드·점검을 거쳐 자동으로 만듭니다.
 
 ## v2.3.0에서 달라진 점
 
@@ -43,7 +47,7 @@
 | `test_parallel.py` 외 | 병렬 통합 검사, 검사 기록, 원본 보호, 결과 페이지·선택·필터, 이어하기 테스트 |
 | `fonts/` | UI 글꼴 Pretendard Regular/Medium/SemiBold/Bold와 라이선스. 실행 시 현재 프로세스에만 등록 |
 | `실행.bat` | 더블클릭 실행용 런처 (Python 자동 탐색) |
-| `VERSION` | 릴리스 버전 (`2.3.0`) |
+| `VERSION` | 릴리스 버전 (`2.3.1`) |
 | `CHANGELOG.md` | 버전별 변경 기록 |
 
 ## 실행
