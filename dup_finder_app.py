@@ -27,6 +27,7 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 
 import dup_core as core
+import scan_state as state
 
 TREE_DISPLAY_LIMIT = 3000          # 화면에 표시할 최대 파일 행 수
 TREE_INSERT_CHUNK = 300            # 한 번에 트리에 넣을 행 수
@@ -232,6 +233,17 @@ class ToggleCheck(tk.Frame):
             self._command()
         return "break"
 
+    def configure(self, cnf=None, **kw):
+        """작업 중 버튼 일괄 잠금(configure(state=...))도 받는다."""
+        state = kw.pop("state", None)
+        if state is not None:
+            self.set_enabled(state != "disabled")
+        if cnf or kw:
+            return super().configure(cnf, **kw)
+        return None
+
+    config = configure
+
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
         fg = self._fg if enabled else COLOR_DISABLED
@@ -346,13 +358,24 @@ class DupFinderApp:
         self._configure_window()
 
         # 상태
+        self._protect = tk.BooleanVar(value=False)
+        self._guard = None
+        self._locked = set()
+        self._page = 0
+        self._page_text = tk.StringVar()
+        self._picked = set()
+        self._matching = set()
+        self._scope = tk.StringVar(value="전체 유형")
+        self._query = tk.StringVar()
+        self._sort = tk.BooleanVar()
+        self._minimum = tk.StringVar(value="0")
+        self._selection = tk.StringVar()
         self.selected_dir = tk.StringVar(value="")
         # 비교할 폴더(2순위부터 순서대로). 비어 있으면 단일 폴더 검사
         self.compare_dirs: list[str] = []
         self._compare_roots: tuple[str, ...] = ()   # 현재 결과가 두 폴더 비교면 채움
         self._plan_from_csv = False                 # 현재 계획을 CSV에서 불러왔는지
         self.excluded_exts_var = tk.StringVar(value="")
-        self.verify_hash_var = tk.BooleanVar(value=True)   # 삭제 전 해시 재검증
         self.use_trash_var = tk.BooleanVar(value=True)     # 휴지통으로 보내기
         self._closing = False                              # 작업 정리 후 종료 대기
         self.status_var = tk.StringVar(value="대기 중")
@@ -991,9 +1014,15 @@ class DupFinderApp:
             bottom, text="+  비교할 폴더 추가", style="Secondary.TButton",
             command=self.on_add_compare_dir)
         self._buttons["compare_add"].pack(side="left")
+        self._combined = tk.BooleanVar(value=False)
+        self._buttons["combined"] = ToggleCheck(
+            bottom, text="병렬 통합 검사 (폴더 내부 포함)",
+            variable=self._combined, command=self._sync_compare_mode,
+            bg=COLOR_CARD)
+        self._buttons["combined"].pack(side="left", padx=(12, 0))
         self._compare_hint = tk.Label(
             bottom, text="", bg=COLOR_CARD, fg=COLOR_SUBTLE,
-            font=(TEXT_MD, 10), anchor="w", justify="left", wraplength=640)
+            font=(TEXT_MD, 10), anchor="w", justify="left", wraplength=330)
         self._compare_hint.pack(side="left", padx=(12, 0))
         self._render_compare_list()
 
@@ -1045,6 +1074,9 @@ class DupFinderApp:
                 text=("같은 파일이 여러 곳에 있으면 순위가 높은 폴더의 파일을 "
                       "남깁니다. '↑ 위로'로 순서를 바꿀 수 있습니다."))
             find_text = f"{count + 1}개 폴더 비교하기  →"
+            if self._combined.get():
+                self._compare_hint.configure(text="원본 보호를 끄면 1순위 내부 사본도 삭제 후보입니다.")
+                find_text = f"{count + 1}개 폴더 통합 검사  →"
         else:
             self._main_rank_badge.pack_forget()
             self._compare_hint.configure(
@@ -1076,8 +1108,7 @@ class DupFinderApp:
         self._render_compare_list()
         self._refresh_action_buttons()
         self.status_var.set(
-            f"비교할 폴더 {len(self.compare_dirs)}개 · 폴더 사이에 겹치는 "
-            "파일을 찾습니다")
+            f"비교할 폴더 {len(self.compare_dirs)}개 · 병렬 통합 검사를 선택하면 내부 중복도 찾습니다")
         self._set_status_dot(COLOR_PRIMARY)
 
     def _move_compare_dir(self, index: int) -> None:
@@ -1112,12 +1143,22 @@ class DupFinderApp:
                  font=(TEXT_MD, 10)).grid(
             row=1, column=2, sticky="w", padx=(10, 18), pady=(13, 0))
 
-        ToggleCheck(
-            card.body, text="삭제 전 파일 내용 해시 재검증 (권장)",
-            variable=self.verify_hash_var,
-            bg=COLOR_CARD).grid(
-            row=2, column=0, columnspan=3, sticky="w", padx=18, pady=(10, 0))
-
+        self._buttons["protect"] = ToggleCheck(
+            card.body,
+            text="원본 보호 · 1순위 드라이브 전체 유지 (같은 드라이브의 다른 폴더 포함)",
+            variable=self._protect, bg=COLOR_CARD)
+        self._buttons["protect"].grid(row=2, column=0, columnspan=3,
+                                      sticky="w", padx=18, pady=(10, 0))
+        history = tk.Frame(card.body, bg=COLOR_CARD)
+        history.grid(row=2, column=3, rowspan=2, sticky="e", padx=18)
+        self._buttons["resume"] = ttk.Button(
+            history, text="중단 검사 이어하기", style="Ghost.TButton",
+            command=self._resume)
+        self._buttons["resume"].pack(side="top", anchor="e")
+        self._buttons["clear_history"] = ttk.Button(
+            history, text="검사 기록 지우기", style="Ghost.TButton",
+            command=self._clear_history)
+        self._buttons["clear_history"].pack(side="top", anchor="e")
         ToggleCheck(
             card.body, text="지운 파일을 휴지통으로 보내기 (권장)",
             variable=self.use_trash_var, command=self._sync_safety_note,
@@ -1215,6 +1256,59 @@ class DupFinderApp:
             right, text="다시 검색", style="Secondary.TButton",
             command=self.on_find)
         self._buttons["rescan"].pack(side="left")
+        self._build_results_filter(header)
+
+    def _build_results_filter(self, header: tk.Frame) -> None:
+        """검색·유형·크기 필터와 페이지 이동을 한 줄에 둔다."""
+        tools = tk.Frame(header, bg=COLOR_BG)
+        tools.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+
+        def label(text: str) -> None:
+            tk.Label(tools, text=text, bg=COLOR_BG, fg=COLOR_MUTED,
+                     font=(TEXT_MD, 10)).pack(side="left", padx=(12, 6))
+
+        self._scope_combo = ttk.Combobox(
+            tools, textvariable=self._scope, state="readonly", width=10,
+            style="App.TCombobox",
+            values=("전체 유형", "내부만", "폴더 간만", "혼합", "보호 포함"))
+        self._scope_combo.pack(side="left")
+        self._scope_combo.bind("<<ComboboxSelected>>",
+                               lambda _e: self._on_filter_change())
+        label("이름·경로")
+        field = ttk.Entry(tools, textvariable=self._query, width=20,
+                          style="App.TEntry")
+        field.pack(side="left")
+        field.bind("<Return>", lambda _e: self._on_filter_change())
+        label("최소 MiB")
+        minimum = ttk.Entry(tools, textvariable=self._minimum, width=5,
+                            style="App.TEntry")
+        minimum.pack(side="left")
+        minimum.bind("<Return>", lambda _e: self._on_filter_change())
+        sort = ToggleCheck(tools, text="절약 용량순", variable=self._sort,
+                           command=self._on_filter_change,
+                           bg=COLOR_BG, fg=COLOR_BODY)
+        sort.pack(side="left", padx=(12, 0))
+        apply_btn = ttk.Button(tools, text="적용", style="ToolGhost.TButton",
+                               command=self._on_filter_change)
+        apply_btn.pack(side="left", padx=(8, 0))
+        reset_btn = ttk.Button(tools, text="초기화", style="ToolGhost.TButton",
+                               command=self._clear_filter)
+        reset_btn.pack(side="left")
+
+        # 결과가 한 페이지면 숨긴다.
+        self._page_nav = tk.Frame(tools, bg=COLOR_BG)
+        prev_btn = ttk.Button(self._page_nav, text="◀", width=3,
+                              style="ToolGhost.TButton",
+                              command=lambda: self._turn(-1))
+        prev_btn.pack(side="left")
+        tk.Label(self._page_nav, textvariable=self._page_text, bg=COLOR_BG,
+                 fg=COLOR_BODY, font=(TEXT_MD, 10)).pack(side="left", padx=4)
+        next_btn = ttk.Button(self._page_nav, text="▶", width=3,
+                              style="ToolGhost.TButton",
+                              command=lambda: self._turn(1))
+        next_btn.pack(side="left")
+        self._filter_widgets = [self._scope_combo, field, minimum, sort,
+                                apply_btn, reset_btn, prev_btn, next_btn]
 
     def _build_metric_cards(self) -> None:
         row = tk.Frame(self.results_page, bg=COLOR_BG)
@@ -1230,7 +1324,7 @@ class DupFinderApp:
              COLOR_TEAL, COLOR_TEAL_SOFT),
             ("reclaim", "정리 가능 용량", "삭제 예정 합계",
              COLOR_AMBER, COLOR_AMBER_SOFT),
-            ("keep", "유지 파일", "그룹당 1개",
+            ("keep", "유지 파일", "보호 파일 포함",
              COLOR_GREEN, COLOR_GREEN_SOFT),
         )
         for index, (key, title, sub, accent, soft) in enumerate(specs):
@@ -1310,7 +1404,7 @@ class DupFinderApp:
         right = tk.Frame(bar, bg=COLOR_BG)
         right.pack(side="right")
         self.delete_only_check = ToggleCheck(
-            right, text="삭제 예정만 보기", variable=self.delete_only_var,
+            right, text="삭제 후보 그룹만", variable=self.delete_only_var,
             command=self._on_filter_change, bg=COLOR_BG, fg=COLOR_BODY)
         self.delete_only_check.pack(side="left", padx=(0, 10))
         self._expand_btn = ttk.Button(
@@ -1325,6 +1419,7 @@ class DupFinderApp:
         self._review_widgets = [
             self.keep_rule_combo, self.delete_only_check,
             self._expand_btn, self._collapse_btn,
+            *self._filter_widgets,
         ]
 
     def _build_tree_card(self) -> None:
@@ -1348,7 +1443,7 @@ class DupFinderApp:
         self.tree.heading("size", text="크기", anchor="e")
         self.tree.heading("mtime", text="수정일", anchor="center")
         self.tree.heading("plan", text="계획", anchor="center")
-        self.tree.column("#0", width=300, minwidth=280, stretch=False)
+        self.tree.column("#0", width=380, minwidth=340, stretch=False)
         self.tree.column("path", width=268, minwidth=230, stretch=True,
                          anchor="w")
         self.tree.column("kind", width=64, minwidth=58, stretch=False,
@@ -1470,8 +1565,15 @@ class DupFinderApp:
         tk.Label(left, textvariable=self._target_summary_var,
                  bg=COLOR_CARD, fg=COLOR_BODY,
                  font=(TEXT_SB, 10, "bold")).pack(side="left")
-        tk.Label(left, text="  ·  삭제 전 SHA-256 재검증", bg=COLOR_CARD,
-                 fg=COLOR_SUBTLE, font=(TEXT_MD, 10)).pack(side="left")
+        self._pick_buttons = []
+        for text, mode in (("이 페이지 선택", "page"),
+                           ("검색 결과 선택", "match"),
+                           ("선택 해제", "clear")):
+            btn = ttk.Button(left, text=text, style="Ghost.TButton",
+                             command=lambda m=mode: self._pick(m))
+            btn.pack(side="left", padx=(10 if mode == "page" else 0, 0))
+            self._pick_buttons.append(btn)
+        self._review_widgets.extend(self._pick_buttons)
 
         right = tk.Frame(bar.body, bg=COLOR_CARD)
         right.grid(row=0, column=1, sticky="e", padx=16, pady=10)
@@ -1677,7 +1779,7 @@ class DupFinderApp:
         add("•  '유지 기준'에서 최신·오래된·짧은 경로 규칙을 한 번에 "
             "적용할 수 있습니다.", "body")
         add("•  '비교할 폴더'에 다른 드라이브/파티션 폴더를 여러 개 추가하면, "
-            "2곳 이상에 겹치는 파일만 찾습니다. 위 '검사할 폴더'가 1순위이고 "
+            "기본은 폴더 간 비교이며 병렬 통합 검사는 내부 사본도 포함합니다. 위 '검사할 폴더'가 1순위이고 "
             "목록 순서대로 2·3…순위이며, 기본으로 순위가 높은 폴더의 파일을 "
             "남깁니다('↑ 위로'로 순서 변경). '순위 낮은 폴더 파일 유지'로 "
             "반대로 바꿀 수도 있습니다.", "body")
@@ -1803,7 +1905,7 @@ class DupFinderApp:
         combo_state = "readonly" if enabled else "disabled"
         button_state = "normal" if enabled else "disabled"
         for widget in self._review_widgets:
-            if widget is self.keep_rule_combo:
+            if isinstance(widget, ttk.Combobox):
                 widget.configure(state=combo_state)
             elif isinstance(widget, ToggleCheck):
                 widget.set_enabled(enabled)
@@ -1877,9 +1979,37 @@ class DupFinderApp:
         if self._empty_action_command is not None:
             self._empty_action_command()
 
-    def _clear_filter(self) -> None:
+    def _reset_review(self):
+        self._scope.set("전체 유형")
+        self._minimum.set("0")
+        self._query.set("")
+        self._sort.set(False)
         self.delete_only_var.set(False)
+        self._picked.clear()
+        self._page = 0
+        self._filters = ("전체 유형", "", 0, False)
+
+    def _clear_filter(self) -> None:
+        if not self._busy:
+            self._reset_review()
+            self._show_plan()
+
+    def _pick(self, mode):
+        if self._busy:
+            return
+        if mode == "clear":
+            self._picked.clear()
+        else:
+            ids = self._matching if mode == "match" else {cid for cid, _ in self._tree_ops}
+            self._picked.update(cid for cid in ids if any(not i.keep for i in self._all_groups[cid]))
         self._show_plan()
+
+    def _chosen(self):
+        return [it for it in self.plan if it.cluster_id in self._picked]
+
+    def _mark(self, cid):
+        return "☑ " if cid in self._picked else "☐ "
+
 
     def _show_progress(self) -> None:
         self._progress_frame.grid()
@@ -1924,6 +2054,7 @@ class DupFinderApp:
         self._busy = True
         self._had_error = False
         self._task_label = label
+        self._phase = None
         self._task_start = time.perf_counter()
         self._task_info = (on_message, on_done)
         self._queue = queue.Queue()
@@ -2075,14 +2206,18 @@ class DupFinderApp:
                 core.human_size(reclaim) if reclaim else "0 B")
             self.metric_vars["keep"].set(f"{keeps:,}")
 
+        targets = [it for it in targets if it.cluster_id in self._picked]
+        reclaim = sum(it.size for it in targets)
+        self._selection.set(f"선택 {len(self._picked):,}그룹 · {len(targets):,}개")
         if hasattr(self, "_target_summary_var"):
             if targets:
                 self._target_summary_var.set(
-                    f"삭제 예정 {len(targets):,}개 · {core.human_size(reclaim)}")
+                    f"선택 {len(self._picked):,}그룹 · 삭제 {len(targets):,}개 · "
+                    f"{core.human_size(reclaim)}")
                 self._target_dot.itemconfigure(
                     self._target_dot_id, fill=COLOR_AMBER)
             else:
-                self._target_summary_var.set("삭제 예정 파일이 없습니다")
+                self._target_summary_var.set("그룹 제목을 눌러 지울 그룹을 고르세요")
                 self._target_dot.itemconfigure(
                     self._target_dot_id, fill=COLOR_DISABLED)
 
@@ -2094,7 +2229,7 @@ class DupFinderApp:
                 delete_btn.configure(
                     text=f"중복 파일 삭제 ({len(targets):,})", state="normal")
             else:
-                delete_btn.configure(text="삭제할 파일 없음", state="disabled")
+                delete_btn.configure(text="그룹 선택 필요", state="disabled")
         export_btn = self._buttons.get("export")
         if export_btn is not None:
             export_btn.configure(state="normal" if self.plan else "disabled")
@@ -2139,7 +2274,7 @@ class DupFinderApp:
             self._set_progress_indeterminate()
             self._set_loading_progress(None)
             self._loading_phase_var.set(
-                f"파일을 찾는 중... {p.done:,}개 발견")
+                f"파일을 찾는 중... {p.done:,}개 발견" + ("\n" + p.message if p.message else ""))
             self.status_var.set(
                 f"1단계 · 파일 스캔 중... {p.done:,}개 발견 "
                 f"· 경과 {_fmt_seconds(elapsed)}")
@@ -2149,13 +2284,19 @@ class DupFinderApp:
             label = ("2단계 · 부분 해시" if p.phase == "partial"
                      else "3단계 · 전체 해시")
             pct = (p.done / p.total * 100) if p.total else 0.0
+            if self._phase != p.phase:
+                self._phase = p.phase
+                self._phase_start = time.perf_counter()
+                self._phase_first = p.done
+            duration = time.perf_counter() - self._phase_start
+            rate = (p.done - self._phase_first) / max(.001, duration)
             eta = ""
-            if p.total and 0 < p.done < p.total:
-                eta = f" · 남은 시간 약 {_fmt_seconds(elapsed / p.done * (p.total - p.done))}"
+            if p.total and 0 < p.done < p.total and rate and duration >= 1:
+                eta = f" · 남은 시간 약 {_fmt_seconds((p.total - p.done) / rate)}"
             self._set_progress_value(pct)
             self._set_loading_progress(pct)
             self._loading_phase_var.set(
-                f"{label} 비교 중... {p.done:,}/{p.total:,}")
+                f"{label} 비교 중... {p.done:,}/{p.total:,}" + ("\n" + p.message if p.message else ""))
             self.status_var.set(
                 f"{label} {p.done:,}/{p.total:,} ({pct:.1f}%) "
                 f"· 경과 {_fmt_seconds(elapsed)}{eta}")
@@ -2211,6 +2352,56 @@ class DupFinderApp:
     # ------------------------------------------------------------------
     # 중복 찾기
     # ------------------------------------------------------------------
+    def _clear_history(self) -> None:
+        if self._busy:
+            return
+        size = state.history_size()
+        if not size:
+            messagebox.showinfo("검사 기록", "지울 검사 기록이 없습니다.",
+                                parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "검사 기록 지우기",
+                f"검사 기록({core.human_size(size)})을 지울까요?\n\n"
+                "검사한 파일 경로와 해시, 중단된 검사 정보가 지워집니다. "
+                "다음 검사는 처음부터 해시를 계산합니다. 파일은 지우지 않습니다.",
+                parent=self.root):
+            return
+        failed = state.clear_history()
+        if failed:
+            messagebox.showwarning(
+                "검사 기록 지우기",
+                "일부 기록을 지우지 못했습니다. 다른 창에서 검사 중이면 "
+                "모두 닫고 다시 시도하세요.\n\n" + ", ".join(failed),
+                parent=self.root)
+            return
+        self._log("검사 기록을 지웠습니다.")
+        self.status_var.set("검사 기록을 지웠습니다")
+
+    def _turn(self, step):
+        if not self._busy and 0 <= self._page + step < getattr(self, "_pages", 0):
+            self._page += step
+            self._show_plan()
+
+    def _resume(self):
+        job = state.pending()
+        if not job:
+            messagebox.showinfo("이어하기", "중단된 검사가 없습니다.", parent=self.root)
+            return
+        try:
+            if state.root_ids(job["roots"]) != job["identities"]:
+                raise ValueError("장치 또는 폴더가 바뀌었습니다.")
+        except (OSError, ValueError, KeyError) as exc:
+            messagebox.showwarning("이어하기", f"기존 폴더를 확인하세요. {exc}", parent=self.root)
+            return
+        self._set_folder(job["roots"][0])
+        self.compare_dirs = job["roots"][1:]
+        self._combined.set(job["combined"])
+        self._protect.set(job["protect"])
+        self.excluded_exts_var.set(job["excluded"])
+        self._render_compare_list()
+        self.on_find()
+
     def on_find(self) -> None:
         root_dir = self._require_dir()
         if root_dir is None:
@@ -2218,6 +2409,7 @@ class DupFinderApp:
         # 1순위(검사할 폴더) + 비교 폴더들. 비교 폴더가 없으면 단일 검사.
         roots = [root_dir] + list(self.compare_dirs)
         compare = len(roots) >= 2
+        combined = compare and self._combined.get()
         if not all(self._allowed_root(r) for r in roots):
             return
         if compare:
@@ -2236,7 +2428,26 @@ class DupFinderApp:
 
         # tk 변수는 반드시 메인 스레드에서 읽어 값만 워커로 넘긴다.
         excluded = core.parse_excluded_exts(self.excluded_exts_var.get())
+        job = dict(roots=roots, combined=combined, protect=self._protect.get(),
+                   excluded=self.excluded_exts_var.get(), id=os.urandom(12).hex())
+        try:
+            guard = state.Protection(root_dir) if job["protect"] else None
+        except OSError as exc:
+            messagebox.showwarning("원본 보호", str(exc), parent=self.root)
+            return
+        if guard is not None and all(guard.contains(r) for r in roots):
+            messagebox.showwarning(
+                "원본 보호",
+                "원본 보호는 1순위 폴더가 있는 드라이브 전체를 지키므로, "
+                "지금 선택한 폴더에서는 지울 수 있는 파일이 없습니다.\n\n"
+                "다른 드라이브의 폴더를 '비교할 폴더'로 추가하거나 "
+                "원본 보호를 끄고 다시 검사하세요.",
+                parent=self.root)
+            return
+        self._guard = guard
+        self._locked.clear()
 
+        self._picked.clear()
         self.plan = []
         self._clear_tree()
         self.delete_only_var.set(False)
@@ -2261,7 +2472,8 @@ class DupFinderApp:
         if compare:
             for rank, path in enumerate(roots, 1):
                 self._log(f"{rank}순위 폴더: {path}")
-            self._log(f"{len(roots)}개 폴더 중 2곳 이상에 겹치는 파일만 찾고, "
+            self._log("폴더 내부와 폴더 간 중복을 함께 검사합니다." if combined else
+                      f"{len(roots)}개 폴더 중 2곳 이상에 겹치는 파일만 찾고, "
                       "순위가 높은 폴더의 파일을 남깁니다.")
         else:
             self._log(f"대상 폴더: {root_dir}")
@@ -2279,13 +2491,21 @@ class DupFinderApp:
 
         def worker(q, cancel):
             report = lambda p: q.put(("progress", p))  # noqa: E731
-            if compare:
-                return core.compare_folders(
-                    *roots, excluded_exts=excluded,
-                    cancel=cancel, report=report)
-            return core.find_duplicates(
-                root_dir, excluded_exts=excluded, cancel=cancel,
-                report=report)
+            job["identities"] = state.root_ids(roots)
+            state.checkpoint(job)
+            cache = state.Cache(roots)
+            try:
+                options = dict(excluded_exts=excluded, cancel=cancel, report=report, cache=cache)
+                result = (core.compare_folders(*roots, combined=combined, **options)
+                          if compare else core.find_duplicates(root_dir, **options))
+                result.stats = (cache.hits, cache.writes,
+                                len(set(cache.devices)), cache.error)
+                result.locked = self._guard.apply(result.plan) if self._guard else set()
+            finally:
+                cache.close()
+            if not result.cancelled and state.pending() == job:
+                state.SESSION.unlink(missing_ok=True)
+            return result
 
         self._start_task("중복 찾기", worker,
                          on_message=self._on_task_message,
@@ -2302,7 +2522,7 @@ class DupFinderApp:
             self._results_subtitle_var.set(
                 "SHA-256이 일치하는 확정 중복만 표시합니다.")
             self._show_start()
-            self.status_var.set("검사 취소됨")
+            self.status_var.set("검사 중단 · 중단 검사 이어하기로 완료된 해시를 재사용합니다.")
             self._set_status_dot(COLOR_AMBER)
             return
 
@@ -2333,12 +2553,21 @@ class DupFinderApp:
         self._log_errors(result.errors)
 
         self.plan = result.plan
+        self._locked = result.locked
+        hits, writes, disks, cache_error = result.stats
+        self._log(f"저장장치 작업 그룹 {disks}개 · 해시 재사용 {hits:,}회 · 신규 {writes:,}회")
+        if cache_error:
+            self._log(f"[참고] 검사 기록을 쓸 수 없어 기록 없이 검사했습니다: {cache_error}")
         self._compare_roots = result.roots
         self._plan_from_csv = False
         self._results_title_var.set("검사 결과")
         if self._compare_roots:
             self._results_subtitle_var.set(
-                "여러 폴더에 걸쳐 SHA-256이 일치하는 파일만 표시합니다.")
+                "통합 검사 · 1순위 내부 사본도 포함됩니다. 그룹당 1개만 유지합니다."
+                if result.combined else "여러 폴더에 걸쳐 SHA-256이 일치하는 파일만 표시합니다.")
+            if result.combined:
+                cross = sum(len({e.side for e in c.entries}) > 1 for c in result.clusters)
+                self._log(f"내부 전용 {len(result.clusters)-cross}그룹 · 폴더 간 {cross}그룹 (혼합 포함)")
             self._keep_rule_var.set(KEEP_RULE_FIRST)
             self.keep_rule_combo.configure(values=KEEP_RULE_COMPARE)
         else:
@@ -2346,6 +2575,8 @@ class DupFinderApp:
                 "SHA-256이 일치하는 확정 중복만 표시합니다.")
             self._keep_rule_var.set(KEEP_RULE_NEWEST)
             self.keep_rule_combo.configure(values=self._keep_rule_base_values)
+        if self._guard:
+            self._results_subtitle_var.set(f"원본 보호 중 · {self._guard.root} 드라이브 전체 유지")
         self._hide_loading()
         self._set_step(3)
         self._show_plan(announce=True)
@@ -2391,6 +2622,8 @@ class DupFinderApp:
         self._tree_gen += 1
         for iid in self.tree.get_children():
             self.tree.delete(iid)
+        self._rows = None
+        self._page_text.set("")
         self._tree_ops = []
         self._tree_pos = 0
         self._tree_inserted = 0
@@ -2400,11 +2633,16 @@ class DupFinderApp:
         self._item_rows.clear()
         self._group_nodes.clear()
         self._group_items.clear()
+        self._all_groups = {}
+        self._pages = 0
 
     def _show_plan(self, announce: bool = False) -> None:
         self._clear_tree()
         gen = self._tree_gen
         self._tree_announce = announce
+        if announce or not hasattr(self, "_filters"):
+            self._reset_review()
+        scope, query, minimum, by_size = self._filters
 
         by_cluster: dict[int, list[core.PlanItem]] = {}
         for it in self.plan:
@@ -2416,18 +2654,45 @@ class DupFinderApp:
             items = by_cluster[cid]
             if only_delete and not any(not it.keep for it in items):
                 continue
+            if items[0].size < minimum or (query and not any(query in it.path.casefold() for it in items)):
+                continue
+            if scope == "보호 포함":
+                if cid not in self._locked:
+                    continue
+            elif scope != "전체 유형":
+                sides = {it.side for it in items}
+                if -1 in sides and self._plan_from_csv:
+                    continue
+                kind = "내부만" if len(sides)==1 else ("혼합" if len(items)>len(sides) else "폴더 간만")
+                if kind != scope:
+                    continue
             selected.append((cid, items))
+        if by_size:
+            selected.sort(key=lambda pair: -sum(it.size for it in pair[1] if not it.keep))
+        self._matching = {cid for cid, _ in selected}
+        self._picked.intersection_update(self._matching)
 
+        self._all_groups = by_cluster
+        total = sum(len(items) for _, items in selected)
+        self._pages = (total + TREE_DISPLAY_LIMIT - 1) // TREE_DISPLAY_LIMIT
+        self._page = 0 if announce else max(0, min(self._page, self._pages - 1))
+        start = self._page * TREE_DISPLAY_LIMIT
+        stop = min(total, start + TREE_DISPLAY_LIMIT)
+        self._page_text.set(f"{self._page+1} / {self._pages} 페이지 · {start+1:,}–{stop:,} / {total:,}개" if total else "결과 없음")
+        if self._pages > 1:
+            self._page_nav.pack(side="right")
+        else:
+            self._page_nav.pack_forget()
         ops = []
-        inserted = 0
-        truncated = False
+        pos = 0
         for cid, items in selected:
-            if inserted >= TREE_DISPLAY_LIMIT:
-                truncated = True
+            end = pos + len(items)
+            if end > start and pos < stop:
+                ops.append((cid, items[max(0,start-pos):stop-pos]))
+            pos = end
+            if pos >= stop:
                 break
-            ops.append((cid, items))
-            inserted += len(items)
-
+        truncated = self._pages > 1
         self._tree_ops = ops
         self._tree_pos = 0
         self._tree_inserted = 0
@@ -2437,7 +2702,7 @@ class DupFinderApp:
         self._refresh_action_buttons()
 
         if not ops:
-            if self.plan and only_delete:
+            if self.plan:
                 self._show_empty("filtered")
             elif not self.plan:
                 self._show_empty("no_results")
@@ -2451,40 +2716,22 @@ class DupFinderApp:
     def _insert_tree_chunk(self, gen: int) -> None:
         if gen != self._tree_gen:
             return
-        end = min(self._tree_pos + TREE_INSERT_CHUNK, len(self._tree_ops))
-        for cid, items in self._tree_ops[self._tree_pos:end]:
-            head = items[0]
-            keep_count = sum(1 for it in items if it.keep)
-            node = self.tree.insert(
-                "", "end", open=True, tags=("group",),
-                text=(f"그룹 {cid} · {len(items)}개 파일 · "
-                      f"{core.human_size(head.size)} · "
-                      f"유지 {keep_count} / 삭제 {len(items) - keep_count}"))
-            self._group_nodes[cid] = node
-            self._group_items[cid] = items
-            for it in items:
-                iid = self.tree.insert(node, "end", text=os.path.basename(it.path),
-                                       values=(
-                    self._display_folder(it),
-                    _kind_label(it.kind),
-                    core.human_size(it.size),
-                    _fmt_time(it.mtime),
-                    "● 유지" if it.keep else "○ 삭제",
-                ), tags=("keep",) if it.keep else ("delete",))
-                self._row_items[iid] = it
-                self._item_rows[it.path] = iid
-            self._tree_inserted += len(items)
-        self._tree_pos = end
-
-        if end < len(self._tree_ops):
+        if self._tree_pos == 0:
+            self._rows = self._render_rows()
+            self._tree_pos = 1
+        for _ in range(TREE_INSERT_CHUNK):
+            try:
+                next(self._rows)
+            except StopIteration:
+                break
+        else:
             self.root.after(16, lambda: self._insert_tree_chunk(gen))
             return
 
         if self._tree_truncated and self._tree_announce:
             self._log(
                 f"[참고] 결과가 많아({self._tree_total_items:,}개) 화면에는 "
-                f"{self._tree_inserted:,}개 항목만 표시합니다. CSV 저장/삭제는 "
-                f"항상 전체 {len(self.plan):,}개를 대상으로 동작합니다.")
+                f"한 페이지에 최대 {TREE_DISPLAY_LIMIT:,}개를 표시합니다. CSV는 전체, 삭제는 선택 그룹 기준입니다.")
         self._tree_announce = False
 
     # ------------------------------------------------------------------
@@ -2492,8 +2739,18 @@ class DupFinderApp:
     # ------------------------------------------------------------------
     def _on_tree_click(self, event) -> None:
         iid = self.tree.identify_row(event.y)
+        if self._busy:
+            return
         item = self._row_items.get(iid)
         if item is None:
+            if "indicator" in self.tree.identify_element(event.x, event.y):
+                return
+            for cid, node in self._group_nodes.items():
+                if node == iid and any(not i.keep for i in self._group_items[cid]):
+                    self._picked.symmetric_difference_update({cid})
+                    self._update_group_visual(cid)
+                    self._update_summary()
+                    return "break"
             return
         if self.tree.identify_column(event.x) != "#5":
             return
@@ -2516,10 +2773,40 @@ class DupFinderApp:
         self._last_toggle_at = now
         self._make_keeper(item)
 
+    def _render_rows(self):
+        for cid, visible in self._tree_ops:
+            items = self._all_groups[cid]
+            head = items[0]
+            keep_count = sum(1 for it in items if it.keep)
+            node = self.tree.insert(
+                "", "end", open=True, tags=("group",),
+                text=(self._mark(cid) + self._scope_label(items) + f"그룹 {cid} · {len(items)}개 파일 · "
+                      f"{core.human_size(head.size)} · "
+                      f"유지 {keep_count} / 삭제 {len(items) - keep_count}"))
+            self._group_nodes[cid] = node
+            self._group_items[cid] = items
+            yield
+            for it in visible:
+                iid = self.tree.insert(node, "end", text=os.path.basename(it.path),
+                                       values=(
+                    self._display_folder(it),
+                    _kind_label(it.kind),
+                    core.human_size(it.size),
+                    _fmt_time(it.mtime),
+                    "● 유지" if it.keep else "○ 삭제",
+                ), tags=("keep",) if it.keep else ("delete",))
+                self._row_items[iid] = it
+                self._item_rows[it.path] = iid
+                self._tree_inserted += 1
+                yield
+
     def _make_keeper(self, item: core.PlanItem) -> None:
         if self._busy:
             # 삭제/검증/CSV 저장 중에는 유지 파일을 바꾸지 않는다.
             self.status_var.set("작업 중에는 유지 파일을 바꿀 수 없습니다.")
+            return
+        if item.cluster_id in self._locked:
+            self.status_var.set("원본 보호 그룹은 유지 파일을 변경할 수 없습니다.")
             return
         if item.keep:
             self.status_var.set(
@@ -2556,6 +2843,14 @@ class DupFinderApp:
         where = name if rel == "." else os.path.join(name, rel)
         return f"{it.side + 1}순위  ·  {where}"
 
+    def _scope_label(self, items):
+        if not self._compare_roots:
+            return ""
+        sides = {it.side for it in items}
+        if len(sides) == 1:
+            return f"[{items[0].side + 1}순위 내부] "
+        return "[내부+폴더 간] " if len(items) > len(sides) else "[폴더 간] "
+
     def _update_group_visual(self, cid: int) -> None:
         items = self._group_items.get(cid, [])
         node = self._group_nodes.get(cid)
@@ -2565,7 +2860,7 @@ class DupFinderApp:
         head = items[0]
         self.tree.item(
             node,
-            text=(f"그룹 {cid} · {len(items)}개 파일 · "
+            text=(self._mark(cid) + self._scope_label(items) + f"그룹 {cid} · {len(items)}개 파일 · "
                   f"{core.human_size(head.size)} · "
                   f"유지 {keep_count} / 삭제 {len(items) - keep_count}"))
         for it in items:
@@ -2629,6 +2924,20 @@ class DupFinderApp:
             self.tree.item(node, open=False)
 
     def _on_filter_change(self) -> None:
+        if self._busy:
+            return
+        try:
+            minimum = int(self._minimum.get().strip() or "0")
+            if minimum < 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("최소 크기", "0 이상의 정수를 입력하세요.", parent=self.root)
+            return
+        self._minimum.set(str(minimum))
+        self._filters = (self._scope.get(), self._query.get().strip().casefold(),
+                         minimum * 1048576, self._sort.get())
+        self._picked.clear()
+        self._page = 0
         self._show_plan()
 
     def _on_keep_rule_change(self, _event=None) -> None:
@@ -2640,6 +2949,8 @@ class DupFinderApp:
             groups.setdefault(it.cluster_id, []).append(it)
         by_rank = label in (KEEP_RULE_FIRST, KEEP_RULE_SECOND)
         for items in groups.values():
+            if items[0].cluster_id in self._locked:
+                continue
             if by_rank:
                 # 그룹 안에서 순위가 가장 높은(또는 낮은) 폴더의 파일 중 최신 1개.
                 sides = [x.side for x in items]
@@ -2664,29 +2975,38 @@ class DupFinderApp:
     # 삭제 (확인 -> 검증+삭제를 한 작업으로 실행)
     # ------------------------------------------------------------------
     def on_delete(self) -> None:
-        targets = [it for it in self.plan if not it.keep]
+        scope, query, minimum, by_size = self._filters
+        if (self._scope.get() != scope or self._query.get().strip().casefold() != query
+                or (self._minimum.get().strip() or "0") != str(minimum // 1048576)
+                or self._sort.get() != by_size):
+            messagebox.showwarning("필터 적용", "변경한 조건을 적용한 후 그룹을 다시 선택하세요.", parent=self.root)
+            return
+        chosen = self._chosen()
+        targets = [it for it in chosen if not it.keep]
         if not targets:
             messagebox.showinfo(
                 "알림", "삭제할 파일이 없습니다.", parent=self.root)
             return
-        deep = bool(self.verify_hash_var.get())
+        deep = True
         method = "trash" if self.use_trash_var.get() else "permanent"
-        forced_deep = False
-        if not deep and (self._plan_from_csv
-                         or any(not it.digest for it in self.plan)):
-            # CSV는 손으로 고쳤을 수 있고, 해시 없는 항목은 크기만으로는
-            # 같은 내용인지 알 수 없으므로 항상 내용까지 재검증한다.
-            deep = forced_deep = True
         # 작업 중 화면 조작과 분리하기 위해 항목까지 복사해서 넘긴다.
-        snapshot = [dataclasses.replace(it) for it in self.plan]
+        try:
+            snapshot = [dataclasses.replace(it) for it in state.deletion_plan(chosen, self._guard)]
+        except ValueError as exc:
+            messagebox.showwarning("원본 보호", str(exc), parent=self.root)
+            return
         total_size = sum(it.size for it in targets)
         groups = len({it.cluster_id for it in targets})
 
-        hidden_note = ""
-        if self._tree_truncated:
-            hidden_note = (
-                f"※ 결과가 많아 표에는 일부만 보입니다. 표에 없는 항목도 "
-                f"포함해 전체 {len(self.plan):,}개 목록 기준으로 삭제합니다.\n\n")
+        hidden_note = ("선택한 그룹 전체에 적용합니다. 다른 페이지의 사본도 포함됩니다.\n"
+                       if self._tree_truncated else "")
+        by_drive = {}
+        for it in targets:
+            key = os.path.splitdrive(it.path)[0] or "로컬"
+            count, size = by_drive.get(key, (0, 0))
+            by_drive[key] = count+1, size+it.size
+        hidden_note += "".join(f"{drive}  {count:,}개 · {core.human_size(size)}\n"
+                               for drive, (count,size) in sorted(by_drive.items())) + "\n"
         onedrive_note = ""
         if any(core.in_onedrive(it.path) for it in targets):
             onedrive_note = (
@@ -2717,12 +3037,6 @@ class DupFinderApp:
             f"삭제 시작: 대상 {len(targets):,}개 / {groups:,}개 그룹 "
             f"({'휴지통' if method == 'trash' else '완전 삭제'}, "
             f"내용 해시 재검증 {'사용' if deep else '미사용'})")
-        if forced_deep:
-            self._log("[참고] CSV 목록이거나 해시 정보가 없는 항목이 있어 "
-                      "재검증 설정과 관계없이 내용 해시를 다시 확인합니다.")
-        elif not deep:
-            self._log("[주의] 해시 재검증이 꺼져 있어 존재/크기만 확인합니다.")
-
         # 영구 삭제를 묻는 Windows 확인 창의 소유 창(앱 창 뒤에 숨지 않게)
         try:
             owner_hwnd = int(self.root.wm_frame(), 16)
@@ -2733,7 +3047,7 @@ class DupFinderApp:
             # 기록 파일을 만들 수 없으면 아무것도 지우지 않고 오류로 끝난다.
             with core.DeletionJournal() as journal:
                 run = core.verify_and_delete(
-                    snapshot, deep=deep, cancel=cancel, method=method,
+                    snapshot, protection=self._guard, deep=deep, cancel=cancel, method=method,
                     journal=journal, owner_hwnd=owner_hwnd,
                     report=lambda p: q.put(("progress", p)))
             run.journal_path = journal.path
@@ -2792,6 +3106,7 @@ class DupFinderApp:
             return
 
         removed = set(dr.removed)
+        self._picked.clear()
         freed = sum(it.size for it in self.plan if it.path in removed)
         self.plan = [it for it in self.plan if it.path not in removed]
         # 유지 파일만 남은 그룹(1개짜리)은 더 이상 중복이 아니므로 뺀다.
@@ -2884,12 +3199,16 @@ class DupFinderApp:
                          on_message=self._on_task_message, on_done=done)
 
     def on_load_csv(self) -> None:
+        if self._protect.get() and not os.path.isdir(self.selected_dir.get()):
+            messagebox.showwarning("원본 보호", "보호할 원본 폴더를 먼저 선택하세요.", parent=self.root)
+            return
         path = filedialog.askopenfilename(
             parent=self.root, title="중복 목록 CSV 불러오기",
             filetypes=[("CSV", "*.csv")])
         if not path:
             return
 
+        self._picked.clear()
         self.plan = []
         self._clear_tree()
         self.delete_only_var.set(False)
@@ -2907,9 +3226,11 @@ class DupFinderApp:
 
         def done(res: core.CsvImportResult) -> None:
             self.plan = res.items
+            self._guard = state.Protection(self.selected_dir.get()) if self._protect.get() else None
+            self._locked = self._guard.apply(self.plan, preserve=True) if self._guard else set()
             self._compare_roots = ()
             self._plan_from_csv = True
-            self._results_title_var.set("불러온 목록")
+            self._results_title_var.set("불러온 목록 · 원본 보호" if self._guard else "불러온 목록")
             self._results_subtitle_var.set(
                 "CSV에 저장된 삭제 계획입니다. 삭제 전 다시 검증합니다.")
             values = tuple(self._keep_rule_base_values) + (KEEP_RULE_CSV,)
@@ -2952,6 +3273,9 @@ class DupFinderApp:
     # 빈 폴더
     # ------------------------------------------------------------------
     def on_empty_dirs(self) -> None:
+        if self._protect.get():
+            messagebox.showinfo("원본 보호", "보호 중에는 빈 폴더를 삭제하지 않습니다.", parent=self.root)
+            return
         root_dir = self._require_dir()
         if root_dir is None:
             return
