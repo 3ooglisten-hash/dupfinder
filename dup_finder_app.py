@@ -233,6 +233,17 @@ class ToggleCheck(tk.Frame):
             self._command()
         return "break"
 
+    def configure(self, cnf=None, **kw):
+        """작업 중 버튼 일괄 잠금(configure(state=...))도 받는다."""
+        state = kw.pop("state", None)
+        if state is not None:
+            self.set_enabled(state != "disabled")
+        if cnf or kw:
+            return super().configure(cnf, **kw)
+        return None
+
+    config = configure
+
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
         fg = self._fg if enabled else COLOR_DISABLED
@@ -1004,10 +1015,11 @@ class DupFinderApp:
             command=self.on_add_compare_dir)
         self._buttons["compare_add"].pack(side="left")
         self._combined = tk.BooleanVar(value=False)
-        self._buttons["combined"] = ttk.Checkbutton(
-            bottom, text="병렬 통합 검사 (폴더 내부 포함)", variable=self._combined,
-            command=self._sync_compare_mode)
-        self._buttons["combined"].pack(side="left", padx=8)
+        self._buttons["combined"] = ToggleCheck(
+            bottom, text="병렬 통합 검사 (폴더 내부 포함)",
+            variable=self._combined, command=self._sync_compare_mode,
+            bg=COLOR_CARD)
+        self._buttons["combined"].pack(side="left", padx=(12, 0))
         self._compare_hint = tk.Label(
             bottom, text="", bg=COLOR_CARD, fg=COLOR_SUBTLE,
             font=(TEXT_MD, 10), anchor="w", justify="left", wraplength=330)
@@ -1131,13 +1143,22 @@ class DupFinderApp:
                  font=(TEXT_MD, 10)).grid(
             row=1, column=2, sticky="w", padx=(10, 18), pady=(13, 0))
 
-        self._buttons["protect"] = ttk.Checkbutton(card.body,
+        self._buttons["protect"] = ToggleCheck(
+            card.body,
             text="원본 보호 · 1순위 드라이브 전체 유지 (같은 드라이브의 다른 폴더 포함)",
-            variable=self._protect)
-        self._buttons["protect"].grid(row=2, column=0, columnspan=3, sticky="w", padx=18, pady=(10,0))
-        self._buttons["resume"] = ttk.Button(card.body, text="중단 검사 이어하기",
+            variable=self._protect, bg=COLOR_CARD)
+        self._buttons["protect"].grid(row=2, column=0, columnspan=3,
+                                      sticky="w", padx=18, pady=(10, 0))
+        history = tk.Frame(card.body, bg=COLOR_CARD)
+        history.grid(row=2, column=3, rowspan=2, sticky="e", padx=18)
+        self._buttons["resume"] = ttk.Button(
+            history, text="중단 검사 이어하기", style="Ghost.TButton",
             command=self._resume)
-        self._buttons["resume"].grid(row=2, column=3, sticky="e", padx=18)
+        self._buttons["resume"].pack(side="top", anchor="e")
+        self._buttons["clear_history"] = ttk.Button(
+            history, text="검사 기록 지우기", style="Ghost.TButton",
+            command=self._clear_history)
+        self._buttons["clear_history"].pack(side="top", anchor="e")
         ToggleCheck(
             card.body, text="지운 파일을 휴지통으로 보내기 (권장)",
             variable=self.use_trash_var, command=self._sync_safety_note,
@@ -1235,27 +1256,59 @@ class DupFinderApp:
             right, text="다시 검색", style="Secondary.TButton",
             command=self.on_find)
         self._buttons["rescan"].pack(side="left")
-        nav = tk.Frame(header, bg=COLOR_BG)
-        nav.grid(row=1, column=0, columnspan=2, sticky="w")
-        ttk.Button(nav, text="◀ 이전", command=lambda: self._turn(-1)).pack(side="left")
-        ttk.Label(nav, textvariable=self._page_text).pack(side="left", padx=8)
-        ttk.Button(nav, text="다음 ▶", command=lambda: self._turn(1)).pack(side="left")
-        ttk.Label(nav, textvariable=self._selection).pack(side="left", padx=10)
-        for label, mode in [("이 페이지 선택","page"), ("검색 결과 선택","match"), ("선택 해제","clear")]:
-            ttk.Button(nav, text=label, command=lambda m=mode: self._pick(m)).pack(side="left")
+        self._build_results_filter(header)
+
+    def _build_results_filter(self, header: tk.Frame) -> None:
+        """검색·유형·크기 필터와 페이지 이동을 한 줄에 둔다."""
         tools = tk.Frame(header, bg=COLOR_BG)
-        tools.grid(row=2, column=0, columnspan=2, sticky="w", pady=4)
-        ttk.Combobox(tools, textvariable=self._scope, state="readonly", width=12,
-                     values=("전체 유형","내부만","폴더 간만","혼합","보호 포함")).pack(side="left")
-        ttk.Label(tools, text="  이름·경로 ").pack(side="left")
-        field = ttk.Entry(tools, textvariable=self._query, width=22)
+        tools.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+
+        def label(text: str) -> None:
+            tk.Label(tools, text=text, bg=COLOR_BG, fg=COLOR_MUTED,
+                     font=(TEXT_MD, 10)).pack(side="left", padx=(12, 6))
+
+        self._scope_combo = ttk.Combobox(
+            tools, textvariable=self._scope, state="readonly", width=10,
+            style="App.TCombobox",
+            values=("전체 유형", "내부만", "폴더 간만", "혼합", "보호 포함"))
+        self._scope_combo.pack(side="left")
+        self._scope_combo.bind("<<ComboboxSelected>>",
+                               lambda _e: self._on_filter_change())
+        label("이름·경로")
+        field = ttk.Entry(tools, textvariable=self._query, width=20,
+                          style="App.TEntry")
         field.pack(side="left")
-        field.bind("<Return>", lambda e: self._on_filter_change())
-        ttk.Label(tools, text="  최소 MiB ").pack(side="left")
-        ttk.Entry(tools, textvariable=self._minimum, width=6).pack(side="left")
-        ttk.Checkbutton(tools, text="절약 용량순", variable=self._sort).pack(side="left")
-        ttk.Button(tools, text="적용", command=self._on_filter_change).pack(side="left")
-        ttk.Button(tools, text="초기화", command=self._clear_filter).pack(side="left")
+        field.bind("<Return>", lambda _e: self._on_filter_change())
+        label("최소 MiB")
+        minimum = ttk.Entry(tools, textvariable=self._minimum, width=5,
+                            style="App.TEntry")
+        minimum.pack(side="left")
+        minimum.bind("<Return>", lambda _e: self._on_filter_change())
+        sort = ToggleCheck(tools, text="절약 용량순", variable=self._sort,
+                           command=self._on_filter_change,
+                           bg=COLOR_BG, fg=COLOR_BODY)
+        sort.pack(side="left", padx=(12, 0))
+        apply_btn = ttk.Button(tools, text="적용", style="ToolGhost.TButton",
+                               command=self._on_filter_change)
+        apply_btn.pack(side="left", padx=(8, 0))
+        reset_btn = ttk.Button(tools, text="초기화", style="ToolGhost.TButton",
+                               command=self._clear_filter)
+        reset_btn.pack(side="left")
+
+        # 결과가 한 페이지면 숨긴다.
+        self._page_nav = tk.Frame(tools, bg=COLOR_BG)
+        prev_btn = ttk.Button(self._page_nav, text="◀", width=3,
+                              style="ToolGhost.TButton",
+                              command=lambda: self._turn(-1))
+        prev_btn.pack(side="left")
+        tk.Label(self._page_nav, textvariable=self._page_text, bg=COLOR_BG,
+                 fg=COLOR_BODY, font=(TEXT_MD, 10)).pack(side="left", padx=4)
+        next_btn = ttk.Button(self._page_nav, text="▶", width=3,
+                              style="ToolGhost.TButton",
+                              command=lambda: self._turn(1))
+        next_btn.pack(side="left")
+        self._filter_widgets = [self._scope_combo, field, minimum, sort,
+                                apply_btn, reset_btn, prev_btn, next_btn]
 
     def _build_metric_cards(self) -> None:
         row = tk.Frame(self.results_page, bg=COLOR_BG)
@@ -1366,6 +1419,7 @@ class DupFinderApp:
         self._review_widgets = [
             self.keep_rule_combo, self.delete_only_check,
             self._expand_btn, self._collapse_btn,
+            *self._filter_widgets,
         ]
 
     def _build_tree_card(self) -> None:
@@ -1389,7 +1443,7 @@ class DupFinderApp:
         self.tree.heading("size", text="크기", anchor="e")
         self.tree.heading("mtime", text="수정일", anchor="center")
         self.tree.heading("plan", text="계획", anchor="center")
-        self.tree.column("#0", width=300, minwidth=280, stretch=False)
+        self.tree.column("#0", width=380, minwidth=340, stretch=False)
         self.tree.column("path", width=268, minwidth=230, stretch=True,
                          anchor="w")
         self.tree.column("kind", width=64, minwidth=58, stretch=False,
@@ -1511,8 +1565,15 @@ class DupFinderApp:
         tk.Label(left, textvariable=self._target_summary_var,
                  bg=COLOR_CARD, fg=COLOR_BODY,
                  font=(TEXT_SB, 10, "bold")).pack(side="left")
-        tk.Label(left, text="  ·  삭제 전 SHA-256 재검증", bg=COLOR_CARD,
-                 fg=COLOR_SUBTLE, font=(TEXT_MD, 10)).pack(side="left")
+        self._pick_buttons = []
+        for text, mode in (("이 페이지 선택", "page"),
+                           ("검색 결과 선택", "match"),
+                           ("선택 해제", "clear")):
+            btn = ttk.Button(left, text=text, style="Ghost.TButton",
+                             command=lambda m=mode: self._pick(m))
+            btn.pack(side="left", padx=(10 if mode == "page" else 0, 0))
+            self._pick_buttons.append(btn)
+        self._review_widgets.extend(self._pick_buttons)
 
         right = tk.Frame(bar.body, bg=COLOR_CARD)
         right.grid(row=0, column=1, sticky="e", padx=16, pady=10)
@@ -1844,7 +1905,7 @@ class DupFinderApp:
         combo_state = "readonly" if enabled else "disabled"
         button_state = "normal" if enabled else "disabled"
         for widget in self._review_widgets:
-            if widget is self.keep_rule_combo:
+            if isinstance(widget, ttk.Combobox):
                 widget.configure(state=combo_state)
             elif isinstance(widget, ToggleCheck):
                 widget.set_enabled(enabled)
@@ -2151,11 +2212,12 @@ class DupFinderApp:
         if hasattr(self, "_target_summary_var"):
             if targets:
                 self._target_summary_var.set(
-                    f"삭제 예정 {len(targets):,}개 · {core.human_size(reclaim)}")
+                    f"선택 {len(self._picked):,}그룹 · 삭제 {len(targets):,}개 · "
+                    f"{core.human_size(reclaim)}")
                 self._target_dot.itemconfigure(
                     self._target_dot_id, fill=COLOR_AMBER)
             else:
-                self._target_summary_var.set("그룹 제목을 눌러 삭제할 그룹을 선택하세요")
+                self._target_summary_var.set("그룹 제목을 눌러 지울 그룹을 고르세요")
                 self._target_dot.itemconfigure(
                     self._target_dot_id, fill=COLOR_DISABLED)
 
@@ -2290,6 +2352,32 @@ class DupFinderApp:
     # ------------------------------------------------------------------
     # 중복 찾기
     # ------------------------------------------------------------------
+    def _clear_history(self) -> None:
+        if self._busy:
+            return
+        size = state.history_size()
+        if not size:
+            messagebox.showinfo("검사 기록", "지울 검사 기록이 없습니다.",
+                                parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "검사 기록 지우기",
+                f"검사 기록({core.human_size(size)})을 지울까요?\n\n"
+                "검사한 파일 경로와 해시, 중단된 검사 정보가 지워집니다. "
+                "다음 검사는 처음부터 해시를 계산합니다. 파일은 지우지 않습니다.",
+                parent=self.root):
+            return
+        failed = state.clear_history()
+        if failed:
+            messagebox.showwarning(
+                "검사 기록 지우기",
+                "일부 기록을 지우지 못했습니다. 다른 창에서 검사 중이면 "
+                "모두 닫고 다시 시도하세요.\n\n" + ", ".join(failed),
+                parent=self.root)
+            return
+        self._log("검사 기록을 지웠습니다.")
+        self.status_var.set("검사 기록을 지웠습니다")
+
     def _turn(self, step):
         if not self._busy and 0 <= self._page + step < getattr(self, "_pages", 0):
             self._page += step
@@ -2343,10 +2431,20 @@ class DupFinderApp:
         job = dict(roots=roots, combined=combined, protect=self._protect.get(),
                    excluded=self.excluded_exts_var.get(), id=os.urandom(12).hex())
         try:
-            self._guard = state.Protection(root_dir) if job["protect"] else None
+            guard = state.Protection(root_dir) if job["protect"] else None
         except OSError as exc:
             messagebox.showwarning("원본 보호", str(exc), parent=self.root)
             return
+        if guard is not None and all(guard.contains(r) for r in roots):
+            messagebox.showwarning(
+                "원본 보호",
+                "원본 보호는 1순위 폴더가 있는 드라이브 전체를 지키므로, "
+                "지금 선택한 폴더에서는 지울 수 있는 파일이 없습니다.\n\n"
+                "다른 드라이브의 폴더를 '비교할 폴더'로 추가하거나 "
+                "원본 보호를 끄고 다시 검사하세요.",
+                parent=self.root)
+            return
+        self._guard = guard
         self._locked.clear()
 
         self._picked.clear()
@@ -2400,7 +2498,8 @@ class DupFinderApp:
                 options = dict(excluded_exts=excluded, cancel=cancel, report=report, cache=cache)
                 result = (core.compare_folders(*roots, combined=combined, **options)
                           if compare else core.find_duplicates(root_dir, **options))
-                result.stats = (cache.hits, cache.writes, len(set(cache.devices)))
+                result.stats = (cache.hits, cache.writes,
+                                len(set(cache.devices)), cache.error)
                 result.locked = self._guard.apply(result.plan) if self._guard else set()
             finally:
                 cache.close()
@@ -2455,8 +2554,10 @@ class DupFinderApp:
 
         self.plan = result.plan
         self._locked = result.locked
-        hits, writes, disks = result.stats
+        hits, writes, disks, cache_error = result.stats
         self._log(f"저장장치 작업 그룹 {disks}개 · 해시 재사용 {hits:,}회 · 신규 {writes:,}회")
+        if cache_error:
+            self._log(f"[참고] 검사 기록을 쓸 수 없어 기록 없이 검사했습니다: {cache_error}")
         self._compare_roots = result.roots
         self._plan_from_csv = False
         self._results_title_var.set("검사 결과")
@@ -2578,6 +2679,10 @@ class DupFinderApp:
         start = self._page * TREE_DISPLAY_LIMIT
         stop = min(total, start + TREE_DISPLAY_LIMIT)
         self._page_text.set(f"{self._page+1} / {self._pages} 페이지 · {start+1:,}–{stop:,} / {total:,}개" if total else "결과 없음")
+        if self._pages > 1:
+            self._page_nav.pack(side="right")
+        else:
+            self._page_nav.pack_forget()
         ops = []
         pos = 0
         for cid, items in selected:
