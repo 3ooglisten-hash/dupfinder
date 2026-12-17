@@ -43,6 +43,7 @@ import sys
 import tempfile
 import threading
 import monitoring
+import next_features as features
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import time
@@ -94,12 +95,23 @@ class CancelToken:
 
     def __init__(self) -> None:
         self._event = threading.Event()
+        self.running = threading.Event()
+        self.running.set()
+
+    def pause(self):
+        if not self._event.is_set():
+            self.running.clear()
+
+    def resume(self):
+        self.running.set()
 
     def cancel(self) -> None:
         self._event.set()
+        self.resume()
 
     @property
     def cancelled(self) -> bool:
+        self.running.wait()
         return self._event.is_set()
 
 
@@ -488,14 +500,14 @@ def _walk_no_links(root_dir: str, onerror: Callable[[OSError], None],
     링크 폴더도 포함한다(빈 폴더 판정에서 "남아 있는 하위 폴더"로 셈).
     rules를 주면 보호 폴더(.git, Program Files 등)에도 내려가지 않는다.
     """
-    if excluded_path(root_dir, excluded_dirs):
+    if features.VAULT in os.path.normcase(os.path.abspath(root_dir)).split(os.sep) or excluded_path(root_dir, excluded_dirs):
         return
     for dirpath, dirnames, filenames in os.walk(root_dir, onerror=onerror):
         all_dirs = list(dirnames)
         kept = []
         for d in dirnames:
             full = os.path.join(dirpath, d)
-            if excluded_path(full, excluded_dirs):
+            if d.casefold() == features.VAULT or excluded_path(full, excluded_dirs):
                 continue
             if _is_link(full):
                 if on_link is not None:
@@ -553,6 +565,9 @@ def scan_files(root_dir: str, *, excluded_dirs=(), excluded_exts: Iterable[str] 
             cancelled = True
             break
         for name in filenames:
+            if cancel and cancel.cancelled:
+                cancelled = True
+                break
             if excluded_set and os.path.splitext(name)[1].lower() in excluded_set:
                 excluded += 1
                 continue
@@ -993,20 +1008,30 @@ def _parallel_scan(roots, *, report, cache=None, **options):
     lock = threading.Lock()
 
     devices = cache.devices if cache else list(range(len(roots)))
-    gates = {d: threading.Lock() for d in devices}
+    partitions = {}
+    for side, device in enumerate(devices):
+        partitions.setdefault(device, []).append(side)
+    scans = [None] * len(roots)
     def scan(side):
         def update(progress):
             with lock:
                 counts[side] = progress.done
                 detail = "  ·  ".join(f"{i+1}순위 {v:,}개" for i,v in enumerate(counts[:4]))
                 report(Progress("scan", sum(counts), None, detail))
-        with gates[devices[side]]:
-            return scan_files(roots[side], report=update if report else None, **options)
+        return scan_files(roots[side], report=update if report else None, **options)
+
+    def run_device(indices):
+        for side in indices:
+            scans[side] = scan(side)
+            if scans[side].cancelled:
+                break
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        scans = list(pool.map(scan, range(len(roots))))
+        list(pool.map(run_device, partitions.values()))
     seen = set()
     for side, result in enumerate(scans):
+        if result is None:
+            continue
         unique = []
         for entry in result.entries:
             if entry.identity:
@@ -1017,7 +1042,7 @@ def _parallel_scan(roots, *, report, cache=None, **options):
             entry.side = side
             unique.append(entry)
         result.entries = unique
-    return _merge_scans(scans)
+    return _merge_scans([sc for sc in scans if sc is not None])
 
 
 def bounded_read(pool, read, batch, limit, cancel):
@@ -1466,8 +1491,8 @@ class DeleteResult:
     journal_error: str = ""     # 삭제 기록에 실패해 멈췄으면 그 이유
 
 
-DELETE_METHODS = ("trash", "permanent")
-_METHOD_LABELS = {"trash": "휴지통", "permanent": "영구 삭제"}
+DELETE_METHODS = ("trash", "permanent", "quarantine")
+_METHOD_LABELS = {"quarantine": "격리", "trash": "휴지통", "permanent": "영구 삭제"}
 
 # --- 삭제 기록 --------------------------------------------------------
 
@@ -1790,6 +1815,11 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
             group_reason = _keeper_stamp_reason(stamp) if keepers is not None else ""
             ready = []
             for item in group[offset:offset+width]:
+                if features.VAULT in os.path.normcase(os.path.realpath(item.path)).split(os.sep):
+                    skip(item, "격리 폴더 보호", keeper_path)
+                    done += 1
+                    progress()
+                    continue
                 reason = group_reason or _target_stamp_reason(
                     item, protection, stamps.get(item.path) if stamps else None)
                 if not reason and method == "trash":
@@ -1808,8 +1838,12 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
             if method == "trash":
                 outcome = _send_to_trash([it.path for it in ready], owner_hwnd)
             for item in ready:
-                error = (outcome.get(item.path, "휴지통 결과 누락") if method == "trash"
-                         else _remove_permanently(item.path))
+                if method == "quarantine":
+                    error = features.quarantine(item, journal, keeper_path, protection)
+                elif method == "trash":
+                    error = outcome.get(item.path, "휴지통 결과 누락")
+                else:
+                    error = _remove_permanently(item.path)
                 finish(item, error, keeper_path)
                 done += 1
                 progress()

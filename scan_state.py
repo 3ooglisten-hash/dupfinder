@@ -56,6 +56,12 @@ def checkpoint(settings):
                                      delete=False) as f:
         json.dump(settings, f)
     os.replace(f.name, target)
+    # Keep a second complete copy so interrupted or corrupted JSON is recoverable.
+    backup = target.with_suffix(".bak")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=target.parent,
+                                     delete=False) as f:
+        json.dump(settings, f)
+    os.replace(f.name, backup)
 
 
 def finish(job_id):
@@ -63,6 +69,7 @@ def finish(job_id):
     paths = [SESSION]
     try:
         paths.insert(0, _session_path(job_id))
+        paths.insert(0, _session_path(job_id).with_suffix(".bak"))
     except ValueError:
         pass
     for path in paths:
@@ -88,6 +95,7 @@ def sessions():
     limit = time.time() - HISTORY_DAYS * 86400
     try:
         files = list(_session_dir().glob("*.json"))
+        files.extend(b for b in _session_dir().glob("*.bak") if not b.with_suffix(".json").exists())
     except OSError:
         files = []
     for path in files + [SESSION]:
@@ -102,6 +110,8 @@ def sessions():
                 pass
             continue
         data = pending_file(path)
+        if path != SESSION and (not data or not {"roots","identities","combined","protect","excluded"} <= data.keys()):
+            data = pending_file(path.with_suffix(".bak")) or data
         if data:
             candidates.append((mtime, data))
     return sorted(candidates, key=lambda c: c[0], reverse=True)
@@ -114,7 +124,7 @@ def pending():
 
 def _session_files(directory):
     try:
-        return list((directory / SESSIONS_DIR).glob("*.json"))
+        return [p for p in (directory / SESSIONS_DIR).glob("*") if p.suffix in (".json",".bak")]
     except OSError:
         return []
 
@@ -320,7 +330,7 @@ class Cache:
                 raise OSError("검사 중 변경된 파일")
             return repr((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
         key = stamp()
-        cached = self._lookup(e.path, stage, key)
+        cached = None if getattr(self,"precise",False) else self._lookup(e.path, stage, key)
         if cached:
             return cached
         digest = compute()
