@@ -38,7 +38,7 @@ POLL_INTERVAL_MS = 60              # 큐 폴링 주기
 MAX_LOG_LINES = 2000               # 로그 위젯 최대 줄 수
 FAILURE_LOG_PREVIEW = 20           # 실패 항목을 로그에 몇 개까지 보여줄지
 EMPTY_DIR_LOG_PREVIEW = 50
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 
 # --- 디자인 토큰 ------------------------------------------------------
 # UI는 Pretendard 4가지 굵기(Regular/Medium/SemiBold/Bold)로 구성하고,
