@@ -1281,6 +1281,7 @@ class VerifyResult:
     missing: List[PlanItem] = field(default_factory=list)     # 대상이 사라짐
     changed: List[PlanItem] = field(default_factory=list)     # 내용/크기가 바뀜
     errors: List[PlanItem] = field(default_factory=list)      # 읽기 오류
+    busy: List[PlanItem] = field(default_factory=list)        # 다른 프로그램이 쓰는 중
     links: List[PlanItem] = field(default_factory=list)       # 유지 파일의 하드링크
     blocked: List[BlockedGroup] = field(default_factory=list)  # 그룹 전체 보류
     protected: List[PlanItem] = field(default_factory=list)   # 보호 폴더 안의 대상
@@ -1861,6 +1862,84 @@ def delete_files(items: Sequence[PlanItem], *, protection=None,
     return result
 
 
+# --- 검증부터 삭제까지 쓰기 막기 ---------------------------------------
+
+# 이미 쓰기용으로 열린 파일은 붙잡을 수 없다(공유 위반·잠금 위반).
+_BUSY_ERRORS = (32, 33)
+BUSY_REASON = "다른 프로그램이 파일을 쓰는 중입니다"
+
+
+class WriteHold:
+    """그룹의 파일을 검증 시작부터 삭제가 끝날 때까지 쓰기 금지로 연다.
+
+    검증과 삭제 사이에 내용을 덮어쓰고 수정 시간까지 되돌리면 크기·시간·
+    파일 번호 비교로는 알 수 없다. 그래서 검증 **전에** 각 파일을 읽기 전용
+    핸들로 열면서 다른 프로그램의 쓰기를 막는다(FILE_SHARE_WRITE 없음).
+    읽기(해시)와 우리 쪽 휴지통 이동·격리·삭제는 되도록 FILE_SHARE_READ |
+    FILE_SHARE_DELETE는 허용한다. 이름을 바꿔 다른 파일로 바꿔치기하는 경우는
+    기존의 파일 번호 비교(KeeperStamp)가 잡는다.
+
+    이미 다른 프로그램이 쓰기용으로 열어 둔 파일은 열리지 않으므로 busy로
+    표시한다. 그 밖의 오류(없음, 권한 등)는 검증 단계가 그대로 판단한다.
+    Windows가 아니면 아무것도 하지 않는다.
+    """
+
+    def __init__(self, paths: Iterable[str]):
+        self._paths = list(dict.fromkeys(paths))
+        self._handles: List[int] = []
+        self.busy: Set[str] = set()
+
+    def __enter__(self) -> "WriteHold":
+        if sys.platform != "win32":
+            return self
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel32.CreateFileW
+        create.restype = wintypes.HANDLE
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.HANDLE]
+        self._close = kernel32.CloseHandle
+        self._close.argtypes = [wintypes.HANDLE]
+        invalid = wintypes.HANDLE(-1).value
+        generic_read, share_read, share_delete = 0x80000000, 0x1, 0x4
+        open_existing = 3
+        # 클라우드 파일을 여는 것만으로 내려받지 않게 한다.
+        flags = 0x80 | 0x00100000      # NORMAL | OPEN_NO_RECALL
+        try:
+            for path in self._paths:
+                handle = create(_long_path(path), generic_read,
+                                share_read | share_delete, None,
+                                open_existing, flags, None)
+                if handle == invalid or handle is None:
+                    if ctypes.get_last_error() in _BUSY_ERRORS:
+                        self.busy.add(path)
+                    continue
+                self._handles.append(handle)
+        except BaseException:
+            self.release()
+            raise
+        return self
+
+    def release(self) -> None:
+        while self._handles:
+            self._close(self._handles.pop())
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+def _long_path(path: str) -> str:
+    """CreateFileW에 넘길 경로. 긴 경로에는 확장 경로 접두어를 붙인다."""
+    full = os.path.abspath(path)
+    if len(full) < 248 or full.startswith("\\\\?\\"):
+        return full
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
 @dataclass
 class DeleteRun:
     """검증 + 삭제를 한 작업으로 묶은 결과."""
@@ -1871,7 +1950,7 @@ class DeleteRun:
 
 
 def _merge_verify(total: VerifyResult, part: VerifyResult) -> None:
-    for name in ("ok", "missing", "changed", "errors", "links", "blocked",
+    for name in ("ok", "missing", "changed", "errors", "busy", "links", "blocked",
                  "protected", "cloud"):
         getattr(total, name).extend(getattr(part, name))
     total.keepers.update(part.keepers)
@@ -1890,6 +1969,31 @@ def _merge_delete(total: DeleteResult, part: DeleteResult) -> None:
     total.cancelled = total.cancelled or part.cancelled
     total.journal_error = total.journal_error or part.journal_error
     total.elapsed += part.elapsed
+
+
+def _verify_held_group(group: List[PlanItem], hold: WriteHold, *,
+                       method: str, journal: Optional[DeletionJournal],
+                       **verify_kw) -> VerifyResult:
+    """붙잡지 못한 파일을 걸러 내고 나머지를 검증한다.
+
+    유지 파일을 다른 프로그램이 쓰고 있으면 그룹 전체를 보류한다. 대상이
+    그렇다면 그 대상만 busy로 빼고 기록에 남긴다.
+    """
+    keeper = next((it for it in group if it.keep), None)
+    targets = [it for it in group if not it.keep]
+    if keeper is not None and keeper.path in hold.busy:
+        result = VerifyResult()
+        result.blocked.append(BlockedGroup(
+            keeper.cluster_id, keeper.path, f"유지 파일: {BUSY_REASON}", len(targets)))
+        return result
+    busy = [it for it in targets if it.path in hold.busy]
+    if busy and journal is not None:
+        for it in busy:
+            journal.record(it, "건너뜀", method, keeper.path if keeper else "", BUSY_REASON)
+    rest = [it for it in group if it not in busy]
+    result = verify_items(rest, **verify_kw) if len(rest) > 1 or not busy else VerifyResult()
+    result.busy.extend(busy)
+    return result
 
 
 def verify_and_delete(plan: Sequence[PlanItem], *, protection=None, deep: bool = True,
@@ -1933,19 +2037,24 @@ def verify_and_delete(plan: Sequence[PlanItem], *, protection=None, deep: bool =
             delete.journal_error = journal.write_error
             break
         base = checked
-        part = verify_items(
-            group, deep=deep, cancel=cancel, algo=algo, rules=rules,
-            report=(lambda p: emit("verify_delete", base + p.done, total,
-                                   message())) if report else None)
-        _merge_verify(verify, part)
-        checked += len(group)
-        if part.cancelled:
-            break
-        if part.ok:
-            _merge_delete(delete, delete_files(
-                part.ok, protection=protection, cancel=cancel,
-                keepers=part.keepers, stamps=part.stamps, method=method,
-                journal=journal, owner_hwnd=owner_hwnd))
+        # 검증을 시작하기 전에 그룹 전체를 쓰기 금지로 잡고, 이 그룹의 삭제가
+        # 끝난 뒤에 놓는다. 그래야 검증한 내용이 삭제 순간까지 그대로다.
+        with WriteHold(it.path for it in group) as hold:
+            part = _verify_held_group(group, hold, deep=deep, cancel=cancel,
+                                      algo=algo, rules=rules, method=method,
+                                      journal=journal,
+                                      report=(lambda p: emit(
+                                          "verify_delete", base + p.done, total,
+                                          message())) if report else None)
+            _merge_verify(verify, part)
+            checked += len(group)
+            if part.cancelled:
+                break
+            if part.ok:
+                _merge_delete(delete, delete_files(
+                    part.ok, protection=protection, cancel=cancel,
+                    keepers=part.keepers, stamps=part.stamps, method=method,
+                    journal=journal, owner_hwnd=owner_hwnd))
         emit("verify_delete", checked, total, message())
         if delete.cancelled or delete.journal_error:
             break

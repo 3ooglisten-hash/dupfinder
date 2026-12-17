@@ -3163,6 +3163,9 @@ class DupFinderApp:
         if vr.cloud:
             self._log(f"  [클라우드] 클라우드에만 있는 대상 {len(vr.cloud):,}개는 "
                       "건너뜁니다.")
+        if vr.busy:
+            self._log(f"  [사용 중] 다른 프로그램이 쓰고 있는 대상 {len(vr.busy):,}개는 "
+                      "건너뜁니다. 그 프로그램을 닫고 다시 검사하세요.")
         for blocked in vr.blocked[:FAILURE_LOG_PREVIEW]:
             self._log(
                 f"  [보류] 그룹 {blocked.cluster_id} - {blocked.reason} "
@@ -3190,7 +3193,8 @@ class DupFinderApp:
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"
                 f"대상 누락 {len(vr.missing):,} / 변경 {len(vr.changed):,} / "
                 f"하드링크 {len(vr.links):,} / 오류 {len(vr.errors):,} / "
-                f"보호 폴더 {len(vr.protected):,} / 클라우드 {len(vr.cloud):,}",
+                f"보호 폴더 {len(vr.protected):,} / 클라우드 {len(vr.cloud):,} / "
+                f"사용 중 {len(vr.busy):,}",
                 parent=self.root)
             return
 
