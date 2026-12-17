@@ -3451,6 +3451,11 @@ def _fmt_time(ts: float) -> str:
 
 
 def main() -> None:
+    # 배포용 EXE 점검(GitHub Actions). 화면을 띄우지 않고 결과 코드로 끝낸다.
+    if "--self-test" in sys.argv:
+        import selftest
+        sys.exit(selftest.run(selftest.report_arg(sys.argv)))
+
     # Windows 고해상도 화면에서 글자가 흐려지지 않게 (실패해도 무해)
     if sys.platform == "win32":
         try:

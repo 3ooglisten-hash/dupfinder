@@ -1,0 +1,32 @@
+# 푸시와 PR마다 테스트만 돌린다. 배포는 release.yml(버전 태그)에서 한다.
+name: 테스트
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"            # 한글 출력이 cp1252 콘솔에서 깨지지 않게
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.8", "3.12"]   # 지원하는 가장 낮은 버전과 배포용 버전
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: 사진 비교용 Pillow 설치
+        run: python -m pip install pillow
+      - name: 테스트
+        run: python -m unittest discover -p "test_*.py" -v
+      - name: 점검 모드(소스)
+        run: python dup_finder_app.py --self-test
