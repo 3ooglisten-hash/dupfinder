@@ -43,6 +43,11 @@ FONT = "Pretendard"              # Regular/Bold 패밀리
 FONT_PATH = "Pretendard"         # 경로 표시 패밀리
 FONT_MD = "Pretendard Medium"    # 본문/라벨용 중간 굵기 (폴백 = FONT)
 FONT_SB = "Pretendard SemiBold"  # 강조/버튼용 세미볼드 (폴백 = FONT)
+# 작은 글씨(9~11pt)용. Pretendard는 OTF(CFF) 글꼴이라 Windows가 ClearType 없이
+# 흐릿하게 그린다. 큰 제목은 괜찮지만 본문·설명·표처럼 작은 글씨는 흐려
+# 보이므로, Windows에 맞춰 다듬어진 맑은 고딕(TrueType)을 쓴다.
+TEXT_MD = "Malgun Gothic"
+TEXT_SB = "Malgun Gothic"        # 굵게는 (TEXT_SB, 크기, "bold")로 쓴다
 COLOR_BG = "#F2F4F8"
 COLOR_CARD = "#FFFFFF"
 COLOR_BORDER = "#E4E9F1"
@@ -184,7 +189,7 @@ class ToggleCheck(tk.Frame):
         self._fg = fg
         self._enabled = True
         if font is None:
-            font = (FONT_MD, 10)
+            font = (TEXT_MD, 10)
         self._box = tk.Canvas(self, width=20, height=20, bg=bg,
                               highlightthickness=0, bd=0, cursor="hand2")
         self._box.pack(side="left")
@@ -286,7 +291,7 @@ def _resolve_fonts(root: tk.Tk) -> tuple[str, str]:
     때문에 폴백 환경에서도 Bold로 보인다.
     Tk 내장 폰트(메뉴·사본 등)도 Pretendard로 맞춘다.
     """
-    global FONT_MD, FONT_SB
+    global FONT_MD, FONT_SB, TEXT_MD, TEXT_SB
     try:
         families = set(tkfont.families(root))
     except tk.TclError:
@@ -306,10 +311,22 @@ def _resolve_fonts(root: tk.Tk) -> tuple[str, str]:
     if path == font:
         path = FONT_MD
 
+    # 작은 글씨는 선명하게 그려지는 맑은 고딕. 맑은 고딕은 역슬래시를
+    # 원화 기호(₩)로 그리므로 경로만 Segoe UI로 쓴다(한글은 자동 대체).
+    # 한국어 Windows는 글꼴 목록에 영어 이름 대신 "맑은 고딕"으로 보여 준다.
+    malgun = next((name for name in ("Malgun Gothic", "맑은 고딕")
+                   if name in families), "")
+    if malgun:
+        TEXT_MD = TEXT_SB = malgun
+        if "Segoe UI" in families:
+            path = "Segoe UI"
+    else:
+        TEXT_MD, TEXT_SB = FONT_MD, FONT_SB
+
     for key in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkCaptionFont",
                 "TkIconFont", "TkTooltipFont", "TkSmallCaptionFont"):
         try:
-            tkfont.nametofont(key).configure(family=font, size=10)
+            tkfont.nametofont(key).configure(family=TEXT_MD, size=10)
         except (tk.TclError, KeyError):
             pass
     return font, path
@@ -336,6 +353,8 @@ class DupFinderApp:
         self._plan_from_csv = False                 # 현재 계획을 CSV에서 불러왔는지
         self.excluded_exts_var = tk.StringVar(value="")
         self.verify_hash_var = tk.BooleanVar(value=True)   # 삭제 전 해시 재검증
+        self.use_trash_var = tk.BooleanVar(value=True)     # 휴지통으로 보내기
+        self._closing = False                              # 작업 정리 후 종료 대기
         self.status_var = tk.StringVar(value="대기 중")
         self.delete_only_var = tk.BooleanVar(value=False)
 
@@ -430,21 +449,21 @@ class DupFinderApp:
         self.root.option_add("*TCombobox*Listbox.foreground", COLOR_TEXT)
         self.root.option_add("*TCombobox*Listbox.selectBackground", COLOR_PRIMARY)
         self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
-        self.root.option_add("*TCombobox*Listbox.font", (FONT_MD, 10))
+        self.root.option_add("*TCombobox*Listbox.font", (TEXT_MD, 10))
 
-        style.configure(".", font=(FONT_MD, 10), background=COLOR_BG,
+        style.configure(".", font=(TEXT_MD, 10), background=COLOR_BG,
                         foreground=COLOR_TEXT)
         style.configure("TLabel", background=COLOR_BG,
-                        foreground=COLOR_TEXT, font=(FONT_MD, 10))
+                        foreground=COLOR_TEXT, font=(TEXT_MD, 10))
         style.configure("TFrame", background=COLOR_BG)
-        style.configure("TButton", font=(FONT_MD, 10), padding=(16, 9),
+        style.configure("TButton", font=(TEXT_MD, 10), padding=(16, 9),
                         relief="flat", borderwidth=1)
 
         style.configure("Primary.TButton", background=COLOR_PRIMARY,
                         foreground="#FFFFFF", bordercolor=COLOR_PRIMARY,
                         lightcolor=COLOR_PRIMARY, darkcolor=COLOR_PRIMARY,
                         focuscolor=COLOR_PRIMARY, padding=(24, 12),
-                        font=(FONT_SB, 11, "bold"))
+                        font=(TEXT_SB, 11, "bold"))
         style.map("Primary.TButton",
                   background=[("active", COLOR_PRIMARY_DARK),
                               ("disabled", "#BFD7FB")],
@@ -456,7 +475,7 @@ class DupFinderApp:
                         foreground=COLOR_BODY, bordercolor="#DCE2EC",
                         lightcolor=COLOR_CARD, darkcolor=COLOR_CARD,
                         focuscolor=COLOR_CARD, padding=(16, 10),
-                        font=(FONT_MD, 10))
+                        font=(TEXT_MD, 10))
         style.map("Secondary.TButton",
                   background=[("active", "#F5F7FA"),
                               ("disabled", "#F8FAFC")],
@@ -467,7 +486,7 @@ class DupFinderApp:
                         foreground="#FFFFFF", bordercolor=COLOR_RED,
                         lightcolor=COLOR_RED, darkcolor=COLOR_RED,
                         focuscolor=COLOR_RED, padding=(22, 11),
-                        font=(FONT_SB, 10, "bold"))
+                        font=(TEXT_SB, 10, "bold"))
         style.map("Danger.TButton",
                   background=[("active", "#B42318"),
                               ("disabled", "#F5C6C4")],
@@ -477,7 +496,7 @@ class DupFinderApp:
 
         style.configure("Ghost.TButton", background=COLOR_CARD,
                         foreground=COLOR_BODY, borderwidth=0,
-                        padding=(10, 7), font=(FONT_MD, 9))
+                        padding=(10, 7), font=(TEXT_MD, 9))
         style.map("Ghost.TButton",
                   background=[("active", "#F2F4F8"),
                               ("disabled", COLOR_CARD)],
@@ -486,7 +505,7 @@ class DupFinderApp:
 
         style.configure("ToolGhost.TButton", background=COLOR_BG,
                         foreground=COLOR_BODY, borderwidth=0,
-                        padding=(10, 7), font=(FONT_MD, 9))
+                        padding=(10, 7), font=(TEXT_MD, 9))
         style.map("ToolGhost.TButton",
                   background=[("active", "#E7ECF3"),
                               ("disabled", COLOR_BG)],
@@ -497,7 +516,7 @@ class DupFinderApp:
                         foreground=COLOR_RED, bordercolor="#FBD5D7",
                         lightcolor=COLOR_RED_SOFT,
                         darkcolor=COLOR_RED_SOFT, padding=(14, 6),
-                        font=(FONT_MD, 9))
+                        font=(TEXT_MD, 9))
         style.map("Stop.TButton",
                   background=[("active", "#FFE4E6"),
                               ("disabled", "#F8FAFC")],
@@ -507,7 +526,7 @@ class DupFinderApp:
                         background=COLOR_CARD, foreground=COLOR_TEXT,
                         bordercolor="#DCE2EC", lightcolor="#DCE2EC",
                         darkcolor="#DCE2EC", insertcolor=COLOR_TEXT,
-                        padding=(12, 9), font=(FONT_MD, 10))
+                        padding=(12, 9), font=(TEXT_MD, 10))
         style.map("App.TEntry",
                   bordercolor=[("focus", COLOR_PRIMARY)],
                   lightcolor=[("focus", COLOR_PRIMARY)],
@@ -517,7 +536,7 @@ class DupFinderApp:
                         background=COLOR_CARD, foreground=COLOR_TEXT,
                         bordercolor="#DCE2EC", lightcolor="#DCE2EC",
                         darkcolor="#DCE2EC", arrowcolor=COLOR_MUTED,
-                        padding=(10, 8), font=(FONT_MD, 10))
+                        padding=(10, 8), font=(TEXT_MD, 10))
         style.map("App.TCombobox",
                   fieldbackground=[("readonly", COLOR_CARD)],
                   foreground=[("readonly", COLOR_TEXT)],
@@ -527,10 +546,10 @@ class DupFinderApp:
 
         style.configure("Treeview", background=COLOR_CARD,
                         fieldbackground=COLOR_CARD, foreground=COLOR_TEXT,
-                        rowheight=38, font=(FONT_MD, 10), borderwidth=0,
+                        rowheight=38, font=(FONT_PATH, 10), borderwidth=0,
                         relief="flat")
         style.configure("Treeview.Heading", background=COLOR_GROUP_BG,
-                        foreground=COLOR_MUTED, font=(FONT_SB, 9, "bold"),
+                        foreground=COLOR_MUTED, font=(TEXT_SB, 9, "bold"),
                         padding=(12, 10), relief="flat", borderwidth=0)
         style.map("Treeview.Heading",
                   background=[("active", "#EFF3F8")])
@@ -651,19 +670,19 @@ class DupFinderApp:
         tk.Label(text_box,
                  text="해시로 확인하는 안전한 중복 파일 관리",
                  bg=COLOR_CARD, fg=COLOR_MUTED,
-                 font=(FONT_MD, 10)).pack(anchor="w", pady=(2, 0))
+                 font=(TEXT_MD, 10)).pack(anchor="w", pady=(2, 0))
 
         right = tk.Frame(header, bg=COLOR_CARD)
         right.grid(row=0, column=2, rowspan=2, sticky="e",
                    padx=(12, 26), pady=14)
         tk.Label(right, text="✓  SHA-256 검증", bg=COLOR_GREEN_SOFT,
-                 fg=COLOR_GREEN, font=(FONT_SB, 9, "bold"),
+                 fg=COLOR_GREEN, font=(TEXT_SB, 9, "bold"),
                  padx=12, pady=7).pack(side="left", padx=(0, 8))
         help_btn = tk.Button(
             right, text="?  사용 방법", command=self._show_help,
             bg=COLOR_CARD, fg=COLOR_MUTED, activebackground="#F5F7FA",
             activeforeground=COLOR_TEXT, relief="flat", bd=0,
-            highlightthickness=0, font=(FONT_MD, 10), cursor="hand2",
+            highlightthickness=0, font=(TEXT_MD, 10), cursor="hand2",
             padx=10, pady=7)
         help_btn.pack(side="left")
         self._bind_hover(help_btn, COLOR_CARD, "#F5F7FA",
@@ -697,15 +716,15 @@ class DupFinderApp:
                                      outline="")
             num = badge.create_text(14, 14, text=str(index),
                                     fill=COLOR_MUTED,
-                                    font=(FONT_SB, 9, "bold"))
+                                    font=(TEXT_SB, 9, "bold"))
             labels = tk.Frame(item, bg=COLOR_CARD)
             labels.pack(side="left")
             title_lbl = tk.Label(labels, text=title, bg=COLOR_CARD,
-                                 fg=COLOR_MUTED, font=(FONT_SB, 10, "bold"),
+                                 fg=COLOR_MUTED, font=(TEXT_SB, 10, "bold"),
                                  anchor="w")
             title_lbl.pack(anchor="w")
             desc_lbl = tk.Label(labels, text=desc, bg=COLOR_CARD,
-                                fg=COLOR_SUBTLE, font=(FONT_MD, 10),
+                                fg=COLOR_SUBTLE, font=(TEXT_MD, 10),
                                 anchor="w")
             desc_lbl.pack(anchor="w")
             self._steps.append({
@@ -731,7 +750,7 @@ class DupFinderApp:
             step["canvas"].itemconfigure(step["num"], text=text, fill=badge_fg)
             step["title"].configure(
                 fg=title_fg,
-                font=(FONT_SB, 10, "bold" if index <= active else "normal"))
+                font=(TEXT_SB, 10, "bold" if index <= active else "normal"))
             step["desc"].configure(
                 fg=COLOR_BODY if index == active else COLOR_SUBTLE)
 
@@ -771,7 +790,7 @@ class DupFinderApp:
             self.start_inner,
             text=("팁  ·  결과 화면에서 '계획' 열을 클릭하거나 행을 "
                   "더블클릭하면 유지할 파일을 직접 바꿀 수 있습니다."),
-            bg=COLOR_BG, fg=COLOR_SUBTLE, font=(FONT_MD, 10),
+            bg=COLOR_BG, fg=COLOR_SUBTLE, font=(TEXT_MD, 10),
             anchor="w").grid(row=3, column=0, sticky="sw",
                              padx=26, pady=(0, 4))
 
@@ -850,7 +869,7 @@ class DupFinderApp:
         tk.Label(left,
                  text="해시로 내용을 확인하고, 그룹마다 꼭 한 개만 남깁니다.",
                  bg=COLOR_CARD, fg=COLOR_MUTED,
-                 font=(FONT_MD, 11), anchor="w").pack(anchor="w", pady=(4, 0))
+                 font=(TEXT_MD, 11), anchor="w").pack(anchor="w", pady=(4, 0))
 
         chips = tk.Frame(left, bg=COLOR_CARD)
         chips.pack(anchor="w", pady=(14, 0))
@@ -859,7 +878,7 @@ class DupFinderApp:
                 ("✓  유지 파일 자동 보호", COLOR_PRIMARY_SOFT, COLOR_PRIMARY),
                 ("✓  하드링크 제외", COLOR_TEAL_SOFT, COLOR_TEAL)):
             tk.Label(chips, text=text, bg=bg, fg=fg,
-                     font=(FONT_SB, 9, "bold"), padx=10, pady=5).pack(
+                     font=(TEXT_SB, 9, "bold"), padx=10, pady=5).pack(
                 side="left", padx=(0, 6))
 
         art = tk.Canvas(card.body, width=214, height=134, bg=COLOR_CARD,
@@ -879,10 +898,10 @@ class DupFinderApp:
         # 여러 폴더 비교일 때만 보이는 순위 배지
         self._main_rank_badge = tk.Label(
             top, text="1순위 · 남길 쪽", bg=COLOR_PRIMARY_SOFT,
-            fg=COLOR_PRIMARY, font=(FONT_SB, 9, "bold"), padx=8, pady=2)
+            fg=COLOR_PRIMARY, font=(TEXT_SB, 9, "bold"), padx=8, pady=2)
         self._main_hint = tk.Label(
             top, text="드라이브 전체 또는 특정 폴더를 선택하세요.",
-            bg=COLOR_CARD, fg=COLOR_MUTED, font=(FONT_MD, 10))
+            bg=COLOR_CARD, fg=COLOR_MUTED, font=(TEXT_MD, 10))
         self._main_hint.pack(side="left", padx=(10, 0), pady=(3, 0))
 
         path_field = RoundedCard(card.body, fill="#F5F7FA",
@@ -913,12 +932,14 @@ class DupFinderApp:
         quick = tk.Frame(card.body, bg=COLOR_CARD)
         quick.grid(row=2, column=0, sticky="ew", padx=18, pady=(10, 0))
         tk.Label(quick, text="빠른 선택", bg=COLOR_CARD, fg=COLOR_SUBTLE,
-                 font=(FONT_SB, 9, "bold")).pack(side="left", padx=(0, 8))
+                 font=(TEXT_SB, 9, "bold")).pack(side="left", padx=(0, 8))
+        # OneDrive 폴더 백업을 켜면 문서·사진·바탕 화면이 OneDrive 안으로
+        # 옮겨지므로, 고정 경로 대신 Windows가 알려 주는 실제 위치를 쓴다.
         locations = (
-            ("다운로드", os.path.expanduser("~/Downloads")),
-            ("사진", os.path.expanduser("~/Pictures")),
-            ("문서", os.path.expanduser("~/Documents")),
-            ("바탕 화면", os.path.expanduser("~/Desktop")),
+            ("다운로드", core.known_folder("downloads")),
+            ("사진", core.known_folder("pictures")),
+            ("문서", core.known_folder("documents")),
+            ("바탕 화면", core.known_folder("desktop")),
         )
         shown = 0
         for label, path in locations:
@@ -928,7 +949,7 @@ class DupFinderApp:
                 quick, text=label, command=lambda p=path: self._set_folder(p),
                 bg=COLOR_CARD, fg=COLOR_PRIMARY, activebackground=COLOR_PRIMARY_SOFT,
                 activeforeground=COLOR_PRIMARY_DARK, relief="flat", bd=0,
-                highlightthickness=0, font=(FONT_MD, 10), cursor="hand2",
+                highlightthickness=0, font=(TEXT_MD, 10), cursor="hand2",
                 padx=10, pady=4)
             btn.pack(side="left", padx=(0, 2))
             self._bind_hover(btn, COLOR_CARD, COLOR_PRIMARY_SOFT,
@@ -938,7 +959,7 @@ class DupFinderApp:
         if not shown:
             tk.Label(quick, text="폴더 선택 버튼으로 위치를 지정하세요.",
                      bg=COLOR_CARD, fg=COLOR_SUBTLE,
-                     font=(FONT_MD, 10)).pack(side="left")
+                     font=(TEXT_MD, 10)).pack(side="left")
 
         self._build_compare_row(card.body)
 
@@ -956,7 +977,7 @@ class DupFinderApp:
         tk.Label(top, text="비교할 폴더", bg=COLOR_CARD, fg=COLOR_TEXT,
                  font=(FONT_SB, 13, "bold")).pack(side="left")
         tk.Label(top, text="선택 · 다른 드라이브/파티션의 폴더와 겹치는 파일을 찾습니다.",
-                 bg=COLOR_CARD, fg=COLOR_MUTED, font=(FONT_MD, 10)).pack(
+                 bg=COLOR_CARD, fg=COLOR_MUTED, font=(TEXT_MD, 10)).pack(
             side="left", padx=(10, 0), pady=(3, 0))
 
         self._compare_list = tk.Frame(parent, bg=COLOR_CARD)
@@ -972,7 +993,7 @@ class DupFinderApp:
         self._buttons["compare_add"].pack(side="left")
         self._compare_hint = tk.Label(
             bottom, text="", bg=COLOR_CARD, fg=COLOR_SUBTLE,
-            font=(FONT_MD, 10), anchor="w", justify="left", wraplength=640)
+            font=(TEXT_MD, 10), anchor="w", justify="left", wraplength=640)
         self._compare_hint.pack(side="left", padx=(12, 0))
         self._render_compare_list()
 
@@ -998,7 +1019,7 @@ class DupFinderApp:
             field.columnconfigure(1, weight=1)
             row = field.body
             tk.Label(row, text=f"{index + 2}순위", bg="#F5F7FA",
-                     fg=COLOR_PRIMARY, font=(FONT_SB, 9, "bold"),
+                     fg=COLOR_PRIMARY, font=(TEXT_SB, 9, "bold"),
                      width=5).grid(row=0, column=0, padx=(10, 6), pady=6)
             tk.Label(row, text=path, bg="#F5F7FA", fg=COLOR_TEXT,
                      font=(FONT_PATH, 10), anchor="w", justify="left",
@@ -1039,6 +1060,8 @@ class DupFinderApp:
         if not d:
             return
         path = os.path.normpath(d)
+        if not self._allowed_root(path):
+            return
         main = self.selected_dir.get().strip()
         # 위 폴더를 아직 고르지 않았으면 비교 폴더끼리만 확인한다.
         candidates = ([main] if main else []) + self.compare_dirs + [path]
@@ -1079,14 +1102,14 @@ class DupFinderApp:
             row=0, column=0, columnspan=4, sticky="w", padx=18, pady=(14, 0))
 
         tk.Label(card.body, text="제외할 확장자", bg=COLOR_CARD,
-                 fg=COLOR_BODY, font=(FONT_MD, 10)).grid(
+                 fg=COLOR_BODY, font=(TEXT_MD, 10)).grid(
             row=1, column=0, sticky="w", padx=(18, 8), pady=(12, 0))
         ttk.Entry(card.body, textvariable=self.excluded_exts_var, width=32,
                   style="App.TEntry").grid(row=1, column=1, sticky="w",
                                            pady=(12, 0))
         tk.Label(card.body, text="쉼표로 구분 · 예: .html, .htm",
                  bg=COLOR_CARD, fg=COLOR_SUBTLE,
-                 font=(FONT_MD, 10)).grid(
+                 font=(TEXT_MD, 10)).grid(
             row=1, column=2, sticky="w", padx=(10, 18), pady=(13, 0))
 
         ToggleCheck(
@@ -1095,17 +1118,33 @@ class DupFinderApp:
             bg=COLOR_CARD).grid(
             row=2, column=0, columnspan=3, sticky="w", padx=18, pady=(10, 0))
 
+        ToggleCheck(
+            card.body, text="지운 파일을 휴지통으로 보내기 (권장)",
+            variable=self.use_trash_var, command=self._sync_safety_note,
+            bg=COLOR_CARD).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=18, pady=(8, 0))
+
         safety = tk.Frame(card.body, bg=COLOR_AMBER_SOFT)
-        safety.grid(row=3, column=0, columnspan=4, sticky="ew",
+        safety.grid(row=4, column=0, columnspan=4, sticky="ew",
                     padx=18, pady=(10, 14))
         tk.Frame(safety, bg=COLOR_AMBER, width=3).pack(side="left", fill="y")
-        tk.Label(
-            safety,
-            text=("삭제는 휴지통을 거치지 않는 완전 삭제입니다. "
-                  "확인 창에서 대상과 유지 파일을 다시 검토하세요."),
-            bg=COLOR_AMBER_SOFT, fg=COLOR_AMBER, font=(FONT_MD, 10),
+        self._safety_note = tk.Label(
+            safety, text="",
+            bg=COLOR_AMBER_SOFT, fg=COLOR_AMBER, font=(TEXT_MD, 10),
             anchor="w", justify="left", padx=10, pady=7,
-            wraplength=940).pack(side="left", fill="x", expand=True)
+            wraplength=940)
+        self._safety_note.pack(side="left", fill="x", expand=True)
+        self._sync_safety_note()
+
+    def _sync_safety_note(self) -> None:
+        if self.use_trash_var.get():
+            text = ("지운 파일은 휴지통으로 갑니다. USB·네트워크 드라이브처럼 "
+                    "휴지통이 없는 곳의 파일은 지우지 않고 건너뜁니다. "
+                    "Windows·프로그램 폴더와 .git 같은 폴더는 검사하지 않습니다.")
+        else:
+            text = ("휴지통을 거치지 않는 완전 삭제입니다. 되돌릴 수 없으니 "
+                    "확인 창에서 대상과 유지 파일을 다시 검토하세요.")
+        self._safety_note.configure(text=text)
 
     def _build_start_actions(self, parent: tk.Misc) -> None:
         row = tk.Frame(parent, bg=COLOR_BG)
@@ -1125,7 +1164,7 @@ class DupFinderApp:
         self._buttons["empty"].pack(side="left", padx=(8, 0))
         self._find_hint = tk.Label(
             row, text="폴더를 선택하면 검사할 수 있습니다",
-            bg=COLOR_BG, fg=COLOR_SUBTLE, font=(FONT_MD, 10))
+            bg=COLOR_BG, fg=COLOR_SUBTLE, font=(TEXT_MD, 10))
         self._find_hint.pack(side="left", padx=(12, 0))
         self._buttons["view_results"] = ttk.Button(
             row, text="이전 결과 보기", style="Secondary.TButton",
@@ -1159,7 +1198,7 @@ class DupFinderApp:
         tk.Label(left, textvariable=self._results_title_var, bg=COLOR_BG,
                  fg=COLOR_TEXT, font=(FONT_SB, 19, "bold")).pack(anchor="w")
         tk.Label(left, textvariable=self._results_subtitle_var,
-                 bg=COLOR_BG, fg=COLOR_MUTED, font=(FONT_MD, 10)).pack(
+                 bg=COLOR_BG, fg=COLOR_MUTED, font=(TEXT_MD, 10)).pack(
             anchor="w", pady=(1, 0))
         self._results_folder_label = tk.Label(
             left, text="", bg=COLOR_BG, fg=COLOR_SUBTLE, font=(FONT_PATH, 10),
@@ -1210,14 +1249,14 @@ class DupFinderApp:
             text = tk.Frame(body, bg=COLOR_CARD)
             text.pack(side="left", fill="both", expand=True)
             tk.Label(text, text=title, bg=COLOR_CARD, fg=COLOR_MUTED,
-                     font=(FONT_MD, 10), anchor="w").pack(anchor="w")
+                     font=(TEXT_MD, 10), anchor="w").pack(anchor="w")
             var = tk.StringVar(value="—")
             self.metric_vars[key] = var
             tk.Label(text, textvariable=var, bg=COLOR_CARD, fg=COLOR_TEXT,
                      font=(FONT_SB, 20, "bold"), anchor="w").pack(
                 anchor="w", pady=(2, 0))
             tk.Label(text, text=sub, bg=COLOR_CARD, fg=COLOR_SUBTLE,
-                     font=(FONT_MD, 10), anchor="w").pack(anchor="w")
+                     font=(TEXT_MD, 10), anchor="w").pack(anchor="w")
 
     def _draw_metric_icon(self, canvas: tk.Canvas, key: str,
                           accent: str, soft: str) -> None:
@@ -1256,7 +1295,7 @@ class DupFinderApp:
         left = tk.Frame(bar, bg=COLOR_BG)
         left.pack(side="left")
         tk.Label(left, text="유지 기준", bg=COLOR_BG, fg=COLOR_MUTED,
-                 font=(FONT_MD, 10)).pack(side="left", padx=(0, 8))
+                 font=(TEXT_MD, 10)).pack(side="left", padx=(0, 8))
         self.keep_rule_combo = ttk.Combobox(
             left, textvariable=self._keep_rule_var,
             values=self._keep_rule_base_values, state="readonly",
@@ -1265,7 +1304,7 @@ class DupFinderApp:
         self.keep_rule_combo.bind("<<ComboboxSelected>>",
                                   self._on_keep_rule_change)
         tk.Label(left, text="더블클릭으로 유지 변경", bg=COLOR_BG,
-                 fg=COLOR_SUBTLE, font=(FONT_MD, 10)).pack(
+                 fg=COLOR_SUBTLE, font=(TEXT_MD, 10)).pack(
             side="left", padx=(12, 0))
 
         right = tk.Frame(bar, bg=COLOR_BG)
@@ -1333,7 +1372,7 @@ class DupFinderApp:
 
         self.tree.tag_configure("group", background=COLOR_GROUP_BG,
                                 foreground=COLOR_BODY,
-                                font=(FONT_SB, 10, "bold"))
+                                font=(TEXT_SB, 10, "bold"))
         self.tree.tag_configure("keep", background=COLOR_GREEN_SOFT,
                                 foreground="#166534")
         self.tree.tag_configure("delete", background=COLOR_AMBER_SOFT,
@@ -1348,7 +1387,7 @@ class DupFinderApp:
             self.root, tearoff=0, bg=COLOR_CARD, fg=COLOR_TEXT,
             activebackground=COLOR_PRIMARY_SOFT,
             activeforeground=COLOR_TEXT, bd=1, relief="solid",
-            font=(FONT_MD, 10))
+            font=(TEXT_MD, 10))
         self._context_menu.add_command(
             label="이 파일을 유지", command=self._context_make_keeper)
         self._context_menu.add_command(
@@ -1380,7 +1419,7 @@ class DupFinderApp:
             value="파일 크기와 해시를 비교하는 중...")
         tk.Label(load_inner, textvariable=self._loading_phase_var,
                  bg=COLOR_CARD, fg=COLOR_MUTED,
-                 font=(FONT_MD, 10)).pack()
+                 font=(TEXT_MD, 10)).pack()
         self._loading_bar = ttk.Progressbar(
             load_inner, mode="indeterminate", length=260,
             style="App.Horizontal.TProgressbar")
@@ -1407,7 +1446,7 @@ class DupFinderApp:
                  bg=COLOR_CARD, fg=COLOR_TEXT,
                  font=(FONT_SB, 15, "bold")).pack(pady=(8, 2))
         tk.Label(empty_inner, textvariable=self._empty_desc_var,
-                 bg=COLOR_CARD, fg=COLOR_MUTED, font=(FONT_MD, 10),
+                 bg=COLOR_CARD, fg=COLOR_MUTED, font=(TEXT_MD, 10),
                  justify="center", wraplength=420).pack()
         self._empty_action = ttk.Button(
             empty_inner, text="다른 폴더 검사", style="Secondary.TButton",
@@ -1430,9 +1469,9 @@ class DupFinderApp:
             value="삭제 예정 파일이 없습니다")
         tk.Label(left, textvariable=self._target_summary_var,
                  bg=COLOR_CARD, fg=COLOR_BODY,
-                 font=(FONT_SB, 10, "bold")).pack(side="left")
+                 font=(TEXT_SB, 10, "bold")).pack(side="left")
         tk.Label(left, text="  ·  삭제 전 SHA-256 재검증", bg=COLOR_CARD,
-                 fg=COLOR_SUBTLE, font=(FONT_MD, 10)).pack(side="left")
+                 fg=COLOR_SUBTLE, font=(TEXT_MD, 10)).pack(side="left")
 
         right = tk.Frame(bar.body, bg=COLOR_CARD)
         right.grid(row=0, column=1, sticky="e", padx=16, pady=10)
@@ -1474,7 +1513,7 @@ class DupFinderApp:
         self.progress_bar.pack(side="left")
         self._progress_text_var = tk.StringVar(value="")
         tk.Label(self._progress_frame, textvariable=self._progress_text_var,
-                 bg=COLOR_CARD, fg=COLOR_SUBTLE, font=(FONT_MD, 10),
+                 bg=COLOR_CARD, fg=COLOR_SUBTLE, font=(TEXT_MD, 10),
                  width=9, anchor="e").pack(side="left", padx=(8, 0))
         self._progress_frame.grid_remove()
 
@@ -1488,7 +1527,7 @@ class DupFinderApp:
             right, text="상세 로그 ▾", command=self._toggle_log,
             bg=COLOR_CARD, fg=COLOR_MUTED, activebackground="#F5F7FA",
             activeforeground=COLOR_TEXT, relief="flat", bd=0,
-            highlightthickness=0, font=(FONT_MD, 10), cursor="hand2",
+            highlightthickness=0, font=(TEXT_MD, 10), cursor="hand2",
             padx=8, pady=5)
         self._log_toggle_btn.pack(side="left")
         self._bind_hover(self._log_toggle_btn, COLOR_CARD, "#F5F7FA",
@@ -1504,7 +1543,7 @@ class DupFinderApp:
         head.grid(row=0, column=0, sticky="ew", padx=14, pady=(9, 5))
         head.columnconfigure(0, weight=1)
         tk.Label(head, text="상세 로그", bg=COLOR_CARD, fg=COLOR_TEXT,
-                 font=(FONT_SB, 10, "bold")).grid(row=0, column=0, sticky="w")
+                 font=(TEXT_SB, 10, "bold")).grid(row=0, column=0, sticky="w")
         right = tk.Frame(head, bg=COLOR_CARD)
         right.grid(row=0, column=1, sticky="e")
         ttk.Button(right, text="지우기", style="Ghost.TButton",
@@ -1597,13 +1636,13 @@ class DupFinderApp:
                  text=(f"중복 파일을 안전하게 정리하는 방법  ·  "
                        f"v{APP_VERSION}"),
                  bg=COLOR_CARD, fg=COLOR_MUTED,
-                 font=(FONT_MD, 10)).pack(anchor="w", padx=24, pady=(3, 16))
+                 font=(TEXT_MD, 10)).pack(anchor="w", padx=24, pady=(3, 16))
         tk.Frame(header, bg=COLOR_BORDER, height=1).pack(fill="x")
 
         body = tk.Frame(win, bg=COLOR_CARD)
         body.pack(fill="both", expand=True, padx=22, pady=(14, 0))
         text = tk.Text(body, wrap="word", bg=COLOR_CARD, fg=COLOR_BODY,
-                       relief="flat", bd=0, font=(FONT_MD, 10),
+                       relief="flat", bd=0, font=(TEXT_MD, 10),
                        padx=2, pady=2, cursor="arrow")
         scroll = ttk.Scrollbar(body, orient="vertical",
                                command=text.yview)
@@ -1614,11 +1653,11 @@ class DupFinderApp:
         text.tag_configure("h", font=(FONT_SB, 13, "bold"),
                            foreground=COLOR_TEXT, spacing1=14,
                            spacing3=4)
-        text.tag_configure("b", font=(FONT_SB, 10, "bold"),
+        text.tag_configure("b", font=(TEXT_SB, 10, "bold"),
                            foreground=COLOR_TEXT)
-        text.tag_configure("body", font=(FONT_MD, 10), foreground=COLOR_BODY,
+        text.tag_configure("body", font=(TEXT_MD, 10), foreground=COLOR_BODY,
                            spacing3=4)
-        text.tag_configure("warn", font=(FONT_SB, 10, "bold"),
+        text.tag_configure("warn", font=(TEXT_SB, 10, "bold"),
                            foreground=COLOR_AMBER)
 
         def add(text_value: str, tag: str = "body") -> None:
@@ -1651,8 +1690,15 @@ class DupFinderApp:
         add("•  모든 비교는 파일 내용 해시(SHA-256)로 확정합니다.", "body")
         add("•  삭제는 그룹당 정확히 한 개의 유지 파일이 있을 때만 진행됩니다.", "body")
         add("•  하드링크와 0바이트 파일은 용량 절감 효과가 없어 제외합니다.", "body")
-        add("•  삭제는 휴지통을 거치지 않는 완전 삭제입니다. 복구할 수 없습니다.",
+        add("•  기본으로 휴지통에 보냅니다. 휴지통이 없는 드라이브(USB·네트워크)의 "
+            "파일은 건너뜁니다. 옵션을 끄면 복구할 수 없는 완전 삭제입니다.",
             "warn")
+        add("•  지우기 직전에 그룹마다 유지 파일이 그대로 있는지 다시 확인합니다.",
+            "body")
+        add("•  Windows·Program Files·AppData 같은 시스템 폴더와 .git, "
+            "node_modules 같은 개발 폴더는 검사하지도 지우지도 않습니다.", "body")
+        add("•  OneDrive '온라인 전용' 파일은 내려받지 않도록 건너뜁니다.", "body")
+        add("•  지우거나 건너뛴 파일은 삭제 기록 CSV로 남습니다.", "body")
         add("단축키", "h")
         add("Ctrl+O 폴더 선택   ·   F5 검사 시작   ·   Ctrl+S CSV 저장   ·   "
             "Ctrl+L 로그   ·   F1 도움말", "body")
@@ -1976,6 +2022,8 @@ class DupFinderApp:
             else:
                 self._set_status_dot(COLOR_DISABLED)
             self._log(f"■ {label} 종료")
+            if self._closing:
+                self.root.destroy()
         else:
             self.root.after(POLL_INTERVAL_MS, self._poll)
 
@@ -2060,14 +2108,23 @@ class DupFinderApp:
             self._set_status_dot(COLOR_AMBER)
 
     def on_close(self) -> None:
-        if self._busy:
-            if not messagebox.askyesno(
-                    "종료", "작업이 실행 중입니다.\n중지하고 종료할까요?",
-                    parent=self.root):
-                return
-            if self._cancel is not None:
-                self._cancel.cancel()
-        self.root.destroy()
+        if not self._busy:
+            self.root.destroy()
+            return
+        if self._closing:
+            # 두 번째로 닫으면 기다리지 않고 바로 닫는다.
+            self.root.destroy()
+            return
+        if not messagebox.askyesno(
+                "종료",
+                "작업이 실행 중입니다.\n중지하고 종료할까요?\n\n"
+                "지금 처리 중인 파일까지 마무리하고 기록을 남긴 뒤 닫습니다.",
+                parent=self.root):
+            return
+        self._closing = True
+        if self._cancel is not None:
+            self._cancel.cancel()
+        self.status_var.set("작업을 정리한 뒤 종료합니다...")
 
     # ------------------------------------------------------------------
     # 진행 상황 표시
@@ -2138,7 +2195,18 @@ class DupFinderApp:
             messagebox.showwarning(
                 "알림", "먼저 폴더/드라이브를 선택하세요.", parent=self.root)
             return None
+        if not self._allowed_root(d):
+            return None
         return d
+
+    def _allowed_root(self, path: str) -> bool:
+        """시스템·프로그램 폴더처럼 검사하면 안 되는 곳이면 알리고 False."""
+        reason = core.check_scan_root(path)
+        if reason:
+            messagebox.showwarning(
+                "검사할 수 없는 폴더", f"{path}\n\n{reason}", parent=self.root)
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # 중복 찾기
@@ -2150,6 +2218,8 @@ class DupFinderApp:
         # 1순위(검사할 폴더) + 비교 폴더들. 비교 폴더가 없으면 단일 검사.
         roots = [root_dir] + list(self.compare_dirs)
         compare = len(roots) >= 2
+        if not all(self._allowed_root(r) for r in roots):
+            return
         if compare:
             try:
                 core.validate_compare_roots(*roots)
@@ -2195,6 +2265,13 @@ class DupFinderApp:
                       "순위가 높은 폴더의 파일을 남깁니다.")
         else:
             self._log(f"대상 폴더: {root_dir}")
+        if any(core.is_drive_root(r) for r in roots):
+            self._log("[참고] 드라이브 전체를 검사합니다. Windows·프로그램 폴더와 "
+                      ".git·node_modules 같은 폴더는 자동으로 건너뜁니다.")
+        if any(core.in_onedrive(r) for r in roots):
+            self._log("[참고] OneDrive 폴더가 포함되어 있습니다. '온라인 전용' "
+                      "파일은 내려받지 않도록 건너뛰고, 여기서 지운 파일은 "
+                      "클라우드와 다른 기기에서도 지워집니다.")
         if excluded:
             self._log("제외 확장자: " + ", ".join(sorted(excluded)))
         else:
@@ -2235,6 +2312,12 @@ class DupFinderApp:
             f"(0바이트 제외 {scan.skipped_empty:,}개, "
             f"하드링크 제외 {scan.skipped_hardlinks:,}개, "
             f"확장자 제외 {scan.excluded:,}개, 오류 {len(scan.errors):,}건)")
+        if scan.skipped_protected:
+            self._log(f"[참고] 시스템·프로그램·개발 폴더와 시스템 파일 "
+                      f"{scan.skipped_protected:,}곳은 검사하지 않았습니다.")
+        if scan.skipped_cloud:
+            self._log(f"[참고] 클라우드에만 있는 파일 {scan.skipped_cloud:,}개는 "
+                      "내려받지 않도록 건너뛰었습니다.")
         self._log(
             f"2단계 완료: 크기 그룹 {result.group_count:,}개 / "
             f"후보 {result.candidates:,}개")
@@ -2374,8 +2457,8 @@ class DupFinderApp:
             keep_count = sum(1 for it in items if it.keep)
             node = self.tree.insert(
                 "", "end", open=True, tags=("group",),
-                text=(f"그룹 {cid}   ·   {len(items)}개 파일   ·   "
-                      f"{core.human_size(head.size)}   ·   "
+                text=(f"그룹 {cid} · {len(items)}개 파일 · "
+                      f"{core.human_size(head.size)} · "
                       f"유지 {keep_count} / 삭제 {len(items) - keep_count}"))
             self._group_nodes[cid] = node
             self._group_items[cid] = items
@@ -2482,8 +2565,8 @@ class DupFinderApp:
         head = items[0]
         self.tree.item(
             node,
-            text=(f"그룹 {cid}   ·   {len(items)}개 파일   ·   "
-                  f"{core.human_size(head.size)}   ·   "
+            text=(f"그룹 {cid} · {len(items)}개 파일 · "
+                  f"{core.human_size(head.size)} · "
                   f"유지 {keep_count} / 삭제 {len(items) - keep_count}"))
         for it in items:
             iid = self._item_rows.get(it.path)
@@ -2587,6 +2670,7 @@ class DupFinderApp:
                 "알림", "삭제할 파일이 없습니다.", parent=self.root)
             return
         deep = bool(self.verify_hash_var.get())
+        method = "trash" if self.use_trash_var.get() else "permanent"
         forced_deep = False
         if not deep and (self._plan_from_csv
                          or any(not it.digest for it in self.plan)):
@@ -2603,34 +2687,57 @@ class DupFinderApp:
             hidden_note = (
                 f"※ 결과가 많아 표에는 일부만 보입니다. 표에 없는 항목도 "
                 f"포함해 전체 {len(self.plan):,}개 목록 기준으로 삭제합니다.\n\n")
+        onedrive_note = ""
+        if any(core.in_onedrive(it.path) for it in targets):
+            onedrive_note = (
+                "※ OneDrive 폴더 안의 파일이 있습니다. 지우면 클라우드와 다른 "
+                "기기에서도 지워집니다.\n\n")
+        if method == "trash":
+            how = ("지운 파일은 휴지통으로 갑니다. 휴지통이 없는 드라이브의 "
+                   "파일은 건너뜁니다.\n\n계속하시겠습니까?")
+            title = "삭제 확인 (휴지통)"
+        else:
+            how = "휴지통을 거치지 않는 완전 삭제입니다. 계속하시겠습니까?"
+            title = "삭제 확인 (완전 삭제)"
         msg = (
             f"삭제 대상: {len(targets):,}개 파일 "
             f"(총 {core.human_size(total_size)}), "
             f"{groups:,}개 그룹\n\n"
-            f"{hidden_note}"
+            f"{hidden_note}{onedrive_note}"
             "확인 후 '유지 파일'과 각 대상의 내용을 다시 검증한 뒤 삭제합니다.\n"
             "유지 파일이 사라졌거나 내용이 바뀐 그룹은 자동으로 보류됩니다.\n\n"
-            "휴지통을 거치지 않는 완전 삭제입니다. 계속하시겠습니까?"
+            f"{how}"
         )
         if not messagebox.askyesno(
-                "삭제 확인 (완전 삭제)", msg, icon="warning",
-                parent=self.root):
+                title, msg, icon="warning", parent=self.root):
             self._log("사용자가 삭제를 취소했습니다.")
             return
 
         self._log(
             f"삭제 시작: 대상 {len(targets):,}개 / {groups:,}개 그룹 "
-            f"(내용 해시 재검증 {'사용' if deep else '미사용'})")
+            f"({'휴지통' if method == 'trash' else '완전 삭제'}, "
+            f"내용 해시 재검증 {'사용' if deep else '미사용'})")
         if forced_deep:
             self._log("[참고] CSV 목록이거나 해시 정보가 없는 항목이 있어 "
                       "재검증 설정과 관계없이 내용 해시를 다시 확인합니다.")
         elif not deep:
             self._log("[주의] 해시 재검증이 꺼져 있어 존재/크기만 확인합니다.")
 
+        # 영구 삭제를 묻는 Windows 확인 창의 소유 창(앱 창 뒤에 숨지 않게)
+        try:
+            owner_hwnd = int(self.root.wm_frame(), 16)
+        except (tk.TclError, ValueError):
+            owner_hwnd = None
+
         def worker(q, cancel):
-            return core.verify_and_delete(
-                snapshot, deep=deep, cancel=cancel,
-                report=lambda p: q.put(("progress", p)))
+            # 기록 파일을 만들 수 없으면 아무것도 지우지 않고 오류로 끝난다.
+            with core.DeletionJournal() as journal:
+                run = core.verify_and_delete(
+                    snapshot, deep=deep, cancel=cancel, method=method,
+                    journal=journal, owner_hwnd=owner_hwnd,
+                    report=lambda p: q.put(("progress", p)))
+            run.journal_path = journal.path
+            return run
 
         self._start_task("중복 파일 삭제", worker,
                          on_message=self._on_task_message,
@@ -2644,6 +2751,12 @@ class DupFinderApp:
             f"(대상 {vr.blocked_targets:,}개), 누락 {len(vr.missing):,}개, "
             f"변경 {len(vr.changed):,}개, 하드링크 {len(vr.links):,}개, "
             f"읽기 오류 {len(vr.errors):,}개")
+        if vr.protected:
+            self._log(f"  [보호] 시스템·프로그램·개발 폴더 안의 대상 "
+                      f"{len(vr.protected):,}개는 지우지 않습니다.")
+        if vr.cloud:
+            self._log(f"  [클라우드] 클라우드에만 있는 대상 {len(vr.cloud):,}개는 "
+                      "건너뜁니다.")
         for blocked in vr.blocked[:FAILURE_LOG_PREVIEW]:
             self._log(
                 f"  [보류] 그룹 {blocked.cluster_id} - {blocked.reason} "
@@ -2668,7 +2781,8 @@ class DupFinderApp:
                 "검증을 통과한 파일이 없어 아무것도 삭제하지 않았습니다.\n"
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"
                 f"대상 누락 {len(vr.missing):,} / 변경 {len(vr.changed):,} / "
-                f"하드링크 {len(vr.links):,} / 오류 {len(vr.errors):,}",
+                f"하드링크 {len(vr.links):,} / 오류 {len(vr.errors):,} / "
+                f"보호 폴더 {len(vr.protected):,} / 클라우드 {len(vr.cloud):,}",
                 parent=self.root)
             return
 
@@ -2692,10 +2806,14 @@ class DupFinderApp:
             self._results_title_var.set("정리 완료")
             self._results_subtitle_var.set(
                 "삭제한 파일과 남은 유지 파일을 정리했습니다.")
-            self._show_empty(
-                "done",
-                f"{dr.deleted:,}개 파일을 삭제했습니다 · "
-                f"{core.human_size(freed)} 확보")
+            if dr.method == "trash":
+                done_text = (f"{dr.deleted:,}개 파일을 휴지통으로 보냈습니다 · "
+                             "휴지통을 비우면 "
+                             f"{core.human_size(freed)}가 확보됩니다")
+            else:
+                done_text = (f"{dr.deleted:,}개 파일을 삭제했습니다 · "
+                             f"{core.human_size(freed)} 확보")
+            self._show_empty("done", done_text)
         else:
             self._show_plan()
 
@@ -2706,9 +2824,19 @@ class DupFinderApp:
         if dr.cancelled:
             self._log("중지 요청으로 일부만 삭제했습니다.")
         if dr.skips:
-            self._log_failures(dr.skips, dr.skipped, "검증 후 변경")
+            self._log_failures(dr.skips, dr.skipped, "건너뜀")
         if dr.failures:
             self._log_failures(dr.failures, dr.failed, "삭제 실패")
+        if run.journal_path:
+            self._log(f"삭제 기록: {run.journal_path}")
+        if dr.journal_error:
+            self._log(f"[중단] 삭제 기록을 남길 수 없어 남은 파일은 지우지 "
+                      f"않았습니다: {dr.journal_error}")
+            messagebox.showwarning(
+                "삭제 중단",
+                "삭제 기록 파일에 쓸 수 없어 중간에 멈췄습니다.\n"
+                "디스크 공간이나 백신 프로그램을 확인한 뒤 다시 시도하세요.\n\n"
+                f"{dr.journal_error}", parent=self.root)
 
         self.status_var.set(
             f"{'삭제 중지됨' if dr.cancelled else '삭제 완료'}: "
@@ -2722,7 +2850,8 @@ class DupFinderApp:
                 f"성공 {dr.deleted:,}개 / 보류 {dr.skipped:,}개 / "
                 f"실패 {dr.failed:,}개\n"
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"
-                "자세한 사유는 로그를 확인하세요.",
+                "자세한 사유는 로그와 삭제 기록 파일에서 확인하세요."
+                + (f"\n\n{run.journal_path}" if run.journal_path else ""),
                 parent=self.root)
 
     # ------------------------------------------------------------------
