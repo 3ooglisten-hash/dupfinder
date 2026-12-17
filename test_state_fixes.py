@@ -1,4 +1,5 @@
 """검사 기록 실패 대비, 기록 정리, 원본 보호 안내, 유지 파일 1개 보장 테스트."""
+import gc
 import sqlite3
 import tempfile
 import time
@@ -116,6 +117,10 @@ class GuiFixes(unittest.TestCase):
         for timer in self.root.tk.splitlist(self.root.tk.call("after", "info")):
             self.root.after_cancel(timer)
         self.root.destroy()
+        # 닫은 화면 객체를 메인 스레드에서 정리한다. 남겨 두면 나중 테스트의
+        # 작업 스레드가 정리하다가 Tcl이 멈춘다.
+        self.app = self.root = None
+        gc.collect()
 
     def test_toggle_follows_busy_state(self):
         toggle = self.app._buttons["protect"]

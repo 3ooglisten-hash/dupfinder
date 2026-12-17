@@ -1,3 +1,4 @@
+import gc
 import tempfile
 import time
 import tkinter as tk
@@ -25,6 +26,7 @@ class Resume(unittest.TestCase):
                  patch.object(gui.messagebox,'showerror') as error, \
                  patch.object(gui.messagebox,'showwarning') as warn:
                 state.checkpoint(job)
+                self.addCleanup(gc.collect)   # 닫은 화면 객체를 메인 스레드에서 정리
                 root = tk.Tk()
                 root.withdraw()
                 try:

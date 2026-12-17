@@ -1,3 +1,4 @@
+import gc
 import os
 import tempfile
 import threading
@@ -65,7 +66,9 @@ class Plus(unittest.TestCase):
             finally:
                 with lock:
                     active -= 1
-        with patch.object(core, 'partial_digest', spy):
+        # HDD(또는 종류를 모르는 디스크)처럼 디스크마다 하나씩 읽는 경우
+        with patch.object(core, 'partial_digest', spy), \
+                patch.object(state, 'disk_readers', return_value=1):
             self.scan()
             self.assertEqual(peak, 1)
             with patch.object(state, 'disk_key', side_effect=[1,2]):
@@ -92,6 +95,7 @@ class Plus(unittest.TestCase):
         self.assertTrue(core._target_stamp_reason(result.plan[0], guard))
 
     def test_pages(self):
+        self.addCleanup(gc.collect)   # 닫은 화면 객체를 메인 스레드에서 정리
         root = tk.Tk()
         root.withdraw()
         app = gui.DupFinderApp(root)

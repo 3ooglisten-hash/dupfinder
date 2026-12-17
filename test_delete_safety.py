@@ -1,5 +1,6 @@
 """삭제 직전 파일 교체 감지, 기본 휴지통, 재검증 취소, 그룹별 검증→삭제,
 이어하기 기록 실패 대비·검사별 분리 테스트."""
+import gc
 import inspect
 import os
 import tempfile
@@ -217,6 +218,7 @@ class CheckpointFailure(unittest.TestCase):
             data.mkdir()
             for n in "12":
                 (data / n).write_bytes(b"same" * 100)
+            self.addCleanup(gc.collect)   # 닫은 화면 객체를 메인 스레드에서 정리
             root = tk.Tk()
             root.withdraw()
             try:
