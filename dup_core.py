@@ -42,6 +42,7 @@ import stat
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -428,7 +429,7 @@ class FileEntry:
     mtime: float
     mtime_ns: int = 0
     side: int = -1      # 두 폴더 비교에서 스캔한 폴더 번호(0/1). 그 외 -1
-
+    identity: Optional[Tuple[int, int]] = None
 
 @dataclass
 class ScanResult:
@@ -569,7 +570,7 @@ def scan_files(root_dir: str, *, excluded_exts: Iterable[str] = (),
             if st.st_ino:
                 seen_identity.add(identity)
             entries.append(FileEntry(full, st.st_size, st.st_ctime, st.st_mtime,
-                                     st.st_mtime_ns))
+                                     st.st_mtime_ns, identity=identity if st.st_ino else None))
             emit("scan", len(entries), None)
 
     emit("scan", len(entries), None, force=True)
@@ -620,10 +621,12 @@ def partial_digest(path: str, size: Optional[int] = None,
     return h.hexdigest(), True
 
 
-def full_digest(path: str, algo: str = DEFAULT_HASH_ALGO) -> str:
+def full_digest(path: str, algo: str = DEFAULT_HASH_ALGO, cancel=None) -> str:
     h = hashlib.new(algo)
     with open(path, "rb") as f:
         while True:
+            if cancel and cancel.cancelled:
+                raise OSError("검사 중단")
             chunk = f.read(CHUNK_SIZE)
             if not chunk:
                 break
@@ -765,7 +768,7 @@ def plan_deletion(clusters: Sequence[Cluster]) -> List[PlanItem]:
     return plan
 
 
-def find_duplicates(root_dir: str, *, excluded_exts: Iterable[str] = (),
+def find_duplicates(root_dir: str, *, cache=None, excluded_exts: Iterable[str] = (),
                     skip_empty: bool = True,
                     cancel: Optional[CancelToken] = None,
                     report: ProgressCb = None,
@@ -781,8 +784,10 @@ def find_duplicates(root_dir: str, *, excluded_exts: Iterable[str] = (),
     groups = group_by_size(scan.entries)
     t2 = time.perf_counter()
 
-    clustered = find_duplicate_clusters(groups, cancel=cancel, report=report,
-                                        algo=algo)
+    if cache:
+        clustered = _parallel_clusters(groups, cancel=cancel, algo=algo, report=report, cache=cache)
+    else:
+        clustered = find_duplicate_clusters(groups, cancel=cancel, algo=algo, report=report)
     t3 = time.perf_counter()
 
     plan = plan_deletion(clustered.clusters)
@@ -811,6 +816,7 @@ class FindResult:
     cancelled: bool = False
     # 두 폴더 비교(compare_folders)일 때만 채워진다.
     roots: Tuple[str, ...] = ()
+    combined: bool = False
     primary_extra: int = 0      # 유지 쪽 폴더 안에서만 겹쳐 결과에서 뺀 사본 수
 
     @property
@@ -910,7 +916,7 @@ def _cross_clusters(clusters: Sequence[Cluster]
     return result, dropped
 
 
-def plan_keep_first(clusters: Sequence[Cluster]) -> List[PlanItem]:
+def plan_keep_first(clusters: Sequence[Cluster], *, include_local=False) -> List[PlanItem]:
     """그룹마다 우선순위가 가장 높은 폴더(side가 가장 작은 쪽)의 파일 1개를
     유지하고 나머지는 삭제.
 
@@ -919,7 +925,7 @@ def plan_keep_first(clusters: Sequence[Cluster]) -> List[PlanItem]:
     plan: List[PlanItem] = []
     for cluster in clusters:
         sides = {e.side for e in cluster.entries if e.side >= 0}
-        if len(sides) < 2:
+        if not sides or (not include_local and len(sides) < 2):
             continue
         top = min(sides)
         keeper = max((e for e in cluster.entries if e.side == top),
@@ -963,7 +969,115 @@ def _scan_roots(roots: Sequence[str], *, excluded_exts: Iterable[str],
     return _merge_scans(scans)
 
 
-def compare_folders(*folders: str,
+def _parallel_scan(roots, *, report, cache=None, **options):
+    """각 경로를 독립 탐색한 뒤 우선순위 순서로 하드링크를 제거한다."""
+    counts = [0] * len(roots)
+    lock = threading.Lock()
+
+    devices = cache.devices if cache else list(range(len(roots)))
+    gates = {d: threading.Lock() for d in devices}
+    def scan(side):
+        def update(progress):
+            with lock:
+                counts[side] = progress.done
+                detail = "  ·  ".join(f"{i+1}순위 {v:,}개" for i,v in enumerate(counts[:4]))
+                report(Progress("scan", sum(counts), None, detail))
+        with gates[devices[side]]:
+            return scan_files(roots[side], report=update if report else None, **options)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        scans = list(pool.map(scan, range(len(roots))))
+    seen = set()
+    for side, result in enumerate(scans):
+        unique = []
+        for entry in result.entries:
+            if entry.identity:
+                if entry.identity in seen:
+                    result.skipped_hardlinks += 1
+                    continue
+                seen.add(entry.identity)
+            entry.side = side
+            unique.append(entry)
+        result.entries = unique
+    return _merge_scans(scans)
+
+
+def _parallel_clusters(groups, *, cancel, report, algo, cache=None):
+    """폴더마다 한 작업자가 읽고, 각 단계가 끝날 때 모든 폴더의 결과를 합친다."""
+    errors = []
+    emit = _Throttle(report).emit
+    lock = threading.Lock()
+    candidates = sum(map(len, groups.values()))
+
+    def run_pass(source, phase):
+        jobs = {}
+        total = done = 0
+        for bucket in source:
+            if len(bucket) < 2:
+                continue
+            for entry, cached in bucket:
+                jobs.setdefault(cache.devices[max(0, entry.side)] if cache else entry.side, []).append((entry, cached))
+                total += 1
+
+        progress = [0] * len(jobs)
+        totals = list(map(len, jobs.values()))
+        def read(pair):
+            index, batch = pair
+            nonlocal done
+            records = []
+            for entry, cached in batch:
+                if cancel and cancel.cancelled:
+                    break
+                try:
+                    if cache and phase == "partial":
+                        small = entry.size <= 2 * CHUNK_SIZE
+                        digest = cache.digest(entry, algo, not small,
+                            lambda: partial_digest(entry.path, entry.size, algo)[0])
+                        cached = digest if small else None
+                    elif cache:
+                        digest = cached or cache.digest(entry, algo, False,
+                            lambda: full_digest(entry.path, algo, cancel))
+                    elif phase == "partial":
+                        digest, whole = partial_digest(entry.path, entry.size, algo)
+                        cached = digest if whole else None
+                    else:
+                        digest = cached or full_digest(entry.path, algo)
+                    records.append(((entry.size, digest), (entry, cached)))
+                except OSError as exc:
+                    with lock:
+                        errors.append((entry.path, f"{phase} 해시 실패: {exc}"))
+                with lock:
+                    done += 1
+                    progress[index] += 1
+                    if report and (done == 1 or done % 32 == 0 or progress[index] == len(batch)):
+                        detail = "  ·  ".join(f"장치 {i+1} {n:,}/{totals[i]:,}" for i,n in enumerate(progress[:4]))
+                        emit(phase, done, total, detail)
+            return records
+
+        merged = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for records in pool.map(read, enumerate(jobs.values())):
+                for key, item in records:
+                    merged.setdefault(key, []).append(item)
+        emit(phase, done, total, force=True)
+        return merged
+
+    initial = ([(entry, None) for entry in group] for group in groups.values())
+    partial = run_pass(initial, "partial")
+    if cancel and cancel.cancelled:
+        return ClusterResult([], errors, candidates, True)
+    final = run_pass(partial.values(), "hash")
+    if cancel and cancel.cancelled:
+        return ClusterResult([], errors, candidates, True)
+    clusters = []
+    for (size, digest), bucket in sorted(final.items()):
+        if len(bucket) >= 2:
+            entries = sorted((e for e, _ in bucket), key=lambda e: e.path)
+            clusters.append(Cluster(len(clusters) + 1, size, digest, entries))
+    return ClusterResult(clusters, errors, candidates, False)
+
+
+def compare_folders(*folders: str, combined: bool = False, cache=None,
                     excluded_exts: Iterable[str] = (),
                     skip_empty: bool = True,
                     cancel: Optional[CancelToken] = None,
@@ -972,7 +1086,8 @@ def compare_folders(*folders: str,
                     rules: Optional[ProtectionRules] = None) -> FindResult:
     """여러 폴더(2개 이상, 다른 드라이브/파티션 가능) 사이에 겹치는 파일을 찾는다.
 
-    * 2개 이상의 폴더에 **걸친** 중복만 결과에 넣는다. 한 폴더 안에서만
+    * combined=True이면 병렬 탐색 및 해시로 내부 중복까지 포함한다.
+    * 기본 모드는 2개 이상의 폴더에 **걸친** 중복만 결과에 넣는다. 한 폴더 안에서만
       겹치는 파일은 제외한다.
     * 넘긴 순서가 우선순위다. 그룹마다 가장 앞 순서 폴더의 파일을 유지하고
       뒤 순서 폴더의 사본을 삭제 대상으로 표시한다.
@@ -982,7 +1097,9 @@ def compare_folders(*folders: str,
     roots = tuple(os.path.normpath(f) for f in folders)
 
     t0 = time.perf_counter()
-    scan = _scan_roots(roots, excluded_exts=excluded_exts,
+    from functools import partial
+    scanner = partial(_parallel_scan, cache=cache) if combined or cache else _scan_roots
+    scan = scanner(roots, excluded_exts=tuple(excluded_exts),
                        skip_empty=skip_empty, cancel=cancel, report=report,
                        rules=rules)
     t1 = time.perf_counter()
@@ -990,19 +1107,24 @@ def compare_folders(*folders: str,
     # 2개 이상의 폴더에 걸친 크기만 해시한다(한 폴더에만 있는 크기는 볼 필요 없음).
     groups = {
         size: es for size, es in group_by_size(scan.entries).items()
-        if len({e.side for e in es}) >= 2
+        if combined or len({e.side for e in es}) >= 2
     }
     t2 = time.perf_counter()
 
     if scan.cancelled:
         clustered = ClusterResult([], [], 0, True)
     else:
-        clustered = find_duplicate_clusters(groups, cancel=cancel,
+        finder = partial(_parallel_clusters, cache=cache) if combined or cache else find_duplicate_clusters
+        clustered = finder(groups, cancel=cancel,
                                             report=report, algo=algo)
     t3 = time.perf_counter()
 
-    clusters, dropped = _cross_clusters(clustered.clusters)
-    plan = plan_keep_first(clusters)
+    if combined:
+        clusters, dropped = clustered.clusters, 0
+        plan = plan_keep_first(clusters, include_local=True)
+    else:
+        clusters, dropped = _cross_clusters(clustered.clusters)
+        plan = plan_keep_first(clusters)
     return FindResult(
         scan=scan,
         clusters=clusters,
@@ -1014,7 +1136,7 @@ def compare_folders(*folders: str,
                  "total": t3 - t0},
         cancelled=scan.cancelled or clustered.cancelled,
         roots=roots,
-        primary_extra=dropped,
+        primary_extra=dropped, combined=combined,
     )
 
 
@@ -1453,7 +1575,9 @@ def _remove_permanently(path: str) -> str:
             return str(first_error)
 
 
-def _target_stamp_reason(item: PlanItem) -> str:
+def _target_stamp_reason(item: PlanItem, protection=None) -> str:
+    if protection and protection.contains(item.path):
+        return "원본 드라이브 보호"
     try:
         st = os.stat(item.path)
     except FileNotFoundError:
@@ -1483,7 +1607,7 @@ def _keeper_stamp_reason(stamp: Optional[KeeperStamp]) -> str:
     return ""
 
 
-def delete_files(items: Sequence[PlanItem], *,
+def delete_files(items: Sequence[PlanItem], *, protection=None,
                  cancel: Optional[CancelToken] = None,
                  report: ProgressCb = None,
                  keepers: Optional[Dict[int, KeeperStamp]] = None,
@@ -1556,7 +1680,7 @@ def delete_files(items: Sequence[PlanItem], *,
 
         ready: List[PlanItem] = []
         for item in group:
-            reason = group_reason or _target_stamp_reason(item)
+            reason = group_reason or _target_stamp_reason(item, protection)
             if not reason and method == "trash":
                 reason = trash_unavailable_reason(item.path)
             if reason:
@@ -1600,7 +1724,7 @@ class DeleteRun:
     journal_path: str = ""     # 삭제 기록 CSV (호출측이 채움)
 
 
-def verify_and_delete(plan: Sequence[PlanItem], *, deep: bool = True,
+def verify_and_delete(plan: Sequence[PlanItem], *, protection=None, deep: bool = True,
                       cancel: Optional[CancelToken] = None,
                       report: ProgressCb = None,
                       algo: str = DEFAULT_HASH_ALGO,
@@ -1624,7 +1748,7 @@ def verify_and_delete(plan: Sequence[PlanItem], *, deep: bool = True,
         return DeleteRun(verify, delete)
     if not verify.ok:
         return DeleteRun(verify, DeleteResult(method=method))
-    delete = delete_files(verify.ok, cancel=cancel, report=report,
+    delete = delete_files(verify.ok, protection=protection, cancel=cancel, report=report,
                           keepers=verify.keepers, method=method,
                           journal=journal, owner_hwnd=owner_hwnd)
     return DeleteRun(verify, delete)
