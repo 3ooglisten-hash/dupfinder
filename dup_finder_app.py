@@ -1171,6 +1171,10 @@ class DupFinderApp:
         self._buttons["exclude_dirs"] = ttk.Button(history,text="제외 폴더 (0)",
             style="Ghost.TButton",command=lambda: review_tools.exclusions(self))
         self._buttons["exclude_dirs"].pack(side="top",anchor="e")
+        self._buttons["restore"] = ttk.Button(
+            history, text="격리 파일 복원", style="Ghost.TButton",
+            command=lambda: review_tools.quarantine_restore(self))
+        self._buttons["restore"].pack(side="top", anchor="e")
         ToggleCheck(
             card.body, text="지운 파일을 휴지통으로 보내기 (권장)",
             variable=self.use_trash_var, command=self._sync_safety_note,

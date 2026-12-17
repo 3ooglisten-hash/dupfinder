@@ -1,6 +1,9 @@
 """Scan preferences, recovery, quarantine and disk totals."""
+import csv
 import json
 import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
 import tempfile
 import uuid
@@ -102,12 +105,131 @@ def quarantine(item, journal, keeper, protection):
 
 def _discard(slot, reason):
     """옮기지 못했으면 만든 빈 칸(과 비게 된 격리 폴더)을 지운다. 비어 있을 때만."""
+    _remove_empty(slot)
+    return reason
+
+
+def _remove_empty(slot):
     for folder in (slot, slot.parent):
         try:
             folder.rmdir()
         except OSError:
             break
-    return reason
+
+
+# --- 격리 복원 --------------------------------------------------------
+
+_SLOT = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass
+class Quarantined:
+    """격리 폴더에 남아 있는 파일 하나."""
+    original: str     # 원래 경로
+    moved: str        # 지금 있는 곳(격리 폴더 안)
+    size: int
+    when: str         # 격리한 시각(기록 CSV의 time)
+    log: str          # 이 내용을 읽은 기록 CSV
+
+
+def _vault_slot(original, moved):
+    """moved가 original을 격리한 자리(<부모>\\VAULT\\<32자리>\\<이름>)면 그 칸 폴더.
+
+    기록 CSV는 손으로 고칠 수 있으므로, 이 모양이 아닌 경로는 절대 옮기지 않는다.
+    """
+    try:
+        src, dst = Path(original), Path(moved)
+    except TypeError:
+        return None
+    if not (src.is_absolute() and dst.is_absolute()):
+        return None
+    slot = dst.parent
+    same = os.path.normcase
+    if (same(dst.name) != same(src.name) or not _SLOT.fullmatch(slot.name)
+            or same(str(slot.parent)) != same(str(src.parent / VAULT))):
+        return None
+    return slot
+
+
+def quarantined(log_dir=None):
+    """아직 격리 폴더에 있는 파일 목록(최근 것 먼저).
+
+    삭제 기록 CSV의 '격리 예정' 줄을 읽는다. 옮긴 직후 앱이 꺼져 '격리' 줄이
+    없더라도, 옮겨진 파일이 실제로 있으면 보여 준다. 이미 되돌렸거나 지운
+    파일은 빠진다.
+    """
+    import dup_core as core
+    folder = Path(log_dir or core.default_journal_dir())
+    try:
+        logs = sorted(folder.glob("*.csv"))
+    except OSError:
+        return []
+    found = {}
+    for log in logs:
+        try:
+            with open(log, encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+        except (OSError, UnicodeError, csv.Error):
+            continue
+        for row in rows:
+            if row.get("result") != "격리 예정":
+                continue
+            original, moved = row.get("path") or "", row.get("reason") or ""
+            if _vault_slot(original, moved) is None or not os.path.isfile(moved):
+                continue
+            try:
+                size = int(row.get("size") or 0)
+            except ValueError:
+                size = 0
+            found[os.path.normcase(moved)] = Quarantined(
+                original, moved, size, row.get("time") or "", str(log))
+    return sorted(found.values(), key=lambda e: e.when, reverse=True)
+
+
+def restore_one(entry):
+    """하나를 원래 자리로 되돌린다. 성공하면 "", 아니면 이유.
+
+    원래 자리에 무엇이든 있으면 덮어쓰지 않는다. Windows의 이름 바꾸기는
+    대상이 있으면 실패하므로, 확인과 이동 사이에 파일이 생겨도 덮어쓰지 않는다.
+    """
+    slot = _vault_slot(entry.original, entry.moved)
+    if slot is None:
+        return "격리 폴더 안의 파일이 아닙니다"
+    try:
+        info = os.lstat(entry.moved)
+    except FileNotFoundError:
+        return "격리한 파일이 없습니다"
+    except OSError as exc:
+        return str(exc)
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+        return "일반 파일이 아닙니다"
+    if os.path.lexists(entry.original):
+        return "원래 자리에 같은 이름의 파일이 있습니다"
+    try:
+        os.rename(entry.moved, entry.original)
+    except FileExistsError:
+        return "원래 자리에 같은 이름의 파일이 있습니다"
+    except OSError as exc:
+        return str(exc)
+    _remove_empty(slot)
+    return ""
+
+
+def restore_quarantined(entries, log_dir=None):
+    """여러 개를 되돌리고 기록 CSV에 남긴다. (성공 목록, [(항목, 이유)])."""
+    import dup_core as core
+    done, failed = [], []
+    with core.DeletionJournal(log_dir) as journal:
+        for entry in entries:
+            reason = restore_one(entry)
+            item = core.PlanItem(entry.original, entry.size, 0, 0, 0, "", False)
+            if reason:
+                failed.append((entry, reason))
+                journal.record(item, "복원 실패", "quarantine", "", reason)
+            else:
+                done.append(entry)
+                journal.record(item, "복원", "quarantine", "", entry.moved)
+    return done, failed
 
 
 def totals(plan, picked):
