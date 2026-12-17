@@ -56,6 +56,12 @@ def checkpoint(settings):
                                      delete=False) as f:
         json.dump(settings, f)
     os.replace(f.name, target)
+    # Keep a second complete copy so interrupted or corrupted JSON is recoverable.
+    backup = target.with_suffix(".bak")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=target.parent,
+                                     delete=False) as f:
+        json.dump(settings, f)
+    os.replace(f.name, backup)
 
 
 def finish(job_id):
@@ -63,6 +69,7 @@ def finish(job_id):
     paths = [SESSION]
     try:
         paths.insert(0, _session_path(job_id))
+        paths.insert(0, _session_path(job_id).with_suffix(".bak"))
     except ValueError:
         pass
     for path in paths:
@@ -82,12 +89,39 @@ def pending_file(path):
     return data if isinstance(data, dict) else None
 
 
-def pending():
+def _str_list(values, *, required=False):
+    return (isinstance(values, list) and (bool(values) or not required)
+            and all(isinstance(v, str) and v for v in values))
+
+
+def session_valid(data):
+    """새 형식 이어하기 파일이 온전한지. 항목이 있는지뿐 아니라 자료형까지 본다.
+
+    하나라도 어긋나면 sessions()가 백업(.bak)을 대신 쓴다. 제외 폴더처럼
+    빠지면 검사 범위가 넓어지는 설정이 조용히 기본값으로 바뀌지 않게 한다.
+    """
+    if not isinstance(data, dict):
+        return False
+    roots = data.get("roots")
+    ids = data.get("identities")
+    return (_str_list(roots, required=True)
+            and isinstance(ids, list) and len(ids) == len(roots)
+            and all(isinstance(i, list) and len(i) == 2
+                    and all(isinstance(n, int) and not isinstance(n, bool) for n in i)
+                    for i in ids)
+            and all(isinstance(data.get(k), bool) for k in ("combined", "protect", "precise"))
+            and isinstance(data.get("excluded"), str)
+            and _str_list(data.get("excluded_dirs"))
+            and isinstance(data.get("id"), str))
+
+
+def sessions():
     """가장 최근에 저장된 미완료 검사. 오래된 기록은 정리한다."""
     candidates = []
     limit = time.time() - HISTORY_DAYS * 86400
     try:
         files = list(_session_dir().glob("*.json"))
+        files.extend(b for b in _session_dir().glob("*.bak") if not b.with_suffix(".json").exists())
     except OSError:
         files = []
     for path in files + [SESSION]:
@@ -102,16 +136,25 @@ def pending():
                 pass
             continue
         data = pending_file(path)
+        if path != SESSION and not session_valid(data):
+            backup = pending_file(path.with_suffix(".bak"))
+            if session_valid(backup):
+                data = backup
+            elif not data:
+                data = backup
         if data:
             candidates.append((mtime, data))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda c: c[0])[1]
+    return sorted(candidates, key=lambda c: c[0], reverse=True)
+
+
+def pending():
+    jobs = sessions()
+    return jobs[0][1] if jobs else None
 
 
 def _session_files(directory):
     try:
-        return list((directory / SESSIONS_DIR).glob("*.json"))
+        return [p for p in (directory / SESSIONS_DIR).glob("*") if p.suffix in (".json",".bak")]
     except OSError:
         return []
 
@@ -317,7 +360,7 @@ class Cache:
                 raise OSError("검사 중 변경된 파일")
             return repr((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
         key = stamp()
-        cached = self._lookup(e.path, stage, key)
+        cached = None if getattr(self,"precise",False) else self._lookup(e.path, stage, key)
         if cached:
             return cached
         digest = compute()

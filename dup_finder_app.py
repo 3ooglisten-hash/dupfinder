@@ -27,6 +27,9 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 
 import dup_core as core
+import monitoring
+import review_tools
+import next_features as features
 import scan_state as state
 
 TREE_DISPLAY_LIMIT = 3000          # 화면에 표시할 최대 파일 행 수
@@ -35,7 +38,7 @@ POLL_INTERVAL_MS = 60              # 큐 폴링 주기
 MAX_LOG_LINES = 2000               # 로그 위젯 최대 줄 수
 FAILURE_LOG_PREVIEW = 20           # 실패 항목을 로그에 몇 개까지 보여줄지
 EMPTY_DIR_LOG_PREVIEW = 50
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 # --- 디자인 토큰 ------------------------------------------------------
 # UI는 Pretendard 4가지 굵기(Regular/Medium/SemiBold/Bold)로 구성하고,
@@ -378,7 +381,11 @@ class DupFinderApp:
         self.excluded_exts_var = tk.StringVar(value="")
         self.use_trash_var = tk.BooleanVar(value=True)     # 휴지통으로 보내기
         self._closing = False                              # 작업 정리 후 종료 대기
+        self.precise = tk.BooleanVar(value=False)
+        self.exclusions = []
         self._resume_id = None                             # 이어하기 중인 검사 ID
+        self._resume_precise = None                        # 이어하는 검사에만 쓰는 정밀 검사 여부
+        self._delete_action = "삭제"                       # 진행 표시에 쓰는 말(삭제/격리)
         self.status_var = tk.StringVar(value="대기 중")
         self.delete_only_var = tk.BooleanVar(value=False)
 
@@ -420,6 +427,7 @@ class DupFinderApp:
 
         self._configure_style()
         self._build_ui()
+        features.restore(self)
         self._bind_shortcuts()
         self._show_start()
         self._refresh_action_buttons()
@@ -1154,18 +1162,24 @@ class DupFinderApp:
         history.grid(row=2, column=3, rowspan=2, sticky="e", padx=18)
         self._buttons["resume"] = ttk.Button(
             history, text="중단 검사 이어하기", style="Ghost.TButton",
-            command=self._resume)
+            command=lambda: review_tools.history(self))
         self._buttons["resume"].pack(side="top", anchor="e")
         self._buttons["clear_history"] = ttk.Button(
             history, text="검사 기록 지우기", style="Ghost.TButton",
             command=self._clear_history)
         self._buttons["clear_history"].pack(side="top", anchor="e")
+        self._buttons["exclude_dirs"] = ttk.Button(history,text="제외 폴더 (0)",
+            style="Ghost.TButton",command=lambda: review_tools.exclusions(self))
+        self._buttons["exclude_dirs"].pack(side="top",anchor="e")
         ToggleCheck(
             card.body, text="지운 파일을 휴지통으로 보내기 (권장)",
             variable=self.use_trash_var, command=self._sync_safety_note,
             bg=COLOR_CARD).grid(
-            row=3, column=0, columnspan=3, sticky="w", padx=18, pady=(8, 0))
+            row=3, column=0, columnspan=2, sticky="w", padx=18, pady=(8, 0))
 
+        self._buttons["precise"] = ttk.Checkbutton(card.body, text="정밀 검사 · 캐시 무시",
+                                                     variable=self.precise)
+        self._buttons["precise"].grid(row=3,column=2,sticky="e",padx=8)
         safety = tk.Frame(card.body, bg=COLOR_AMBER_SOFT)
         safety.grid(row=4, column=0, columnspan=4, sticky="ew",
                     padx=18, pady=(10, 14))
@@ -1257,6 +1271,8 @@ class DupFinderApp:
             right, text="다시 검색", style="Secondary.TButton",
             command=self.on_find)
         self._buttons["rescan"].pack(side="left")
+        self._buttons["dashboard"] = ttk.Button(right,text="디스크 통계",command=lambda: review_tools.dashboard(self))
+        self._buttons["dashboard"].pack(side="left",padx=4)
         self._build_results_filter(header)
 
     def _build_results_filter(self, header: tk.Frame) -> None:
@@ -1487,7 +1503,8 @@ class DupFinderApp:
         self._context_menu.add_command(
             label="이 파일을 유지", command=self._context_make_keeper)
         self._context_menu.add_command(
-            label="폴더 열기", command=self._context_open_folder)
+            label="미리보기 및 사본 비교", command=lambda: review_tools.compare(self))
+        self._context_menu.add_command(label="폴더 열기", command=self._context_open_folder)
         self._context_menu.add_command(
             label="경로 복사", command=self._context_copy_path)
 
@@ -1516,6 +1533,8 @@ class DupFinderApp:
         tk.Label(load_inner, textvariable=self._loading_phase_var,
                  bg=COLOR_CARD, fg=COLOR_MUTED,
                  font=(TEXT_MD, 10)).pack()
+        self._metrics_live = tk.StringVar()
+        ttk.Label(load_inner,textvariable=self._metrics_live, wraplength=600).pack()
         self._loading_bar = ttk.Progressbar(
             load_inner, mode="indeterminate", length=260,
             style="App.Horizontal.TProgressbar")
@@ -1578,6 +1597,8 @@ class DupFinderApp:
 
         right = tk.Frame(bar.body, bg=COLOR_CARD)
         right.grid(row=0, column=1, sticky="e", padx=16, pady=10)
+        self._buttons["vault"] = ttk.Button(right,text="선택 격리", command=lambda: self.on_delete(True))
+        self._buttons["vault"].pack(side="left",padx=4)
         self._buttons["export"] = ttk.Button(
             right, text="CSV 저장", style="Secondary.TButton",
             command=self.on_export_csv, state="disabled")
@@ -1622,6 +1643,7 @@ class DupFinderApp:
 
         right = tk.Frame(bar, bg=COLOR_CARD)
         right.grid(row=0, column=2, sticky="e", padx=(0, 20), pady=4)
+        self.pause_btn = ttk.Button(right,text="일시정지",command=self.toggle_pause)
         self._buttons["stop"] = ttk.Button(
             right, text="중지", style="Stop.TButton", state="disabled",
             command=self.on_stop)
@@ -2057,9 +2079,14 @@ class DupFinderApp:
         self._task_label = label
         self._phase = None
         self._task_start = time.perf_counter()
+        monitoring.reset()
+        self._tick_metrics(self._task_start)
         self._task_info = (on_message, on_done)
         self._queue = queue.Queue()
         self._cancel = core.CancelToken()
+        if label == "중복 찾기":
+            self.pause_btn.configure(text="일시정지",state="normal")
+            self.pause_btn.pack(side="left",before=self._buttons["stop"])
 
         for name, btn in self._buttons.items():
             btn.configure(state="normal" if name == "stop" else "disabled")
@@ -2141,6 +2168,7 @@ class DupFinderApp:
             self._cancel = None
             self._worker = None
             self._busy = False
+            self.pause_btn.pack_forget()
             for name, btn in self._buttons.items():
                 btn.configure(state="disabled" if name == "stop" else "normal")
             self._set_review_enabled(True)
@@ -2224,6 +2252,7 @@ class DupFinderApp:
 
         if self._busy:
             return
+        self._buttons["vault"].configure(state="normal" if targets else "disabled")
         delete_btn = self._buttons.get("delete")
         if delete_btn is not None:
             if targets:
@@ -2235,6 +2264,23 @@ class DupFinderApp:
         if export_btn is not None:
             export_btn.configure(state="normal" if self.plan else "disabled")
 
+    def toggle_pause(self):
+        if not self._cancel or self._task_label != "중복 찾기":
+            return
+        if self._cancel.running.is_set():
+            self._cancel.pause()
+            self.pause_btn.configure(text="계속하기")
+            self.status_var.set("일시정지 · 계속하기를 누르면 검사를 재개합니다")
+        else:
+            self._cancel.resume()
+            self.pause_btn.configure(text="일시정지")
+
+    def save_preferences(self):
+        try:
+            features.save(self)
+        except (OSError, ValueError) as exc:
+            self._log(f"설정 저장 실패 · {exc}")
+
     def on_stop(self) -> None:
         if self._cancel is not None:
             self._cancel.cancel()
@@ -2244,6 +2290,7 @@ class DupFinderApp:
             self._set_status_dot(COLOR_AMBER)
 
     def on_close(self) -> None:
+        self.save_preferences()
         if not self._busy:
             self.root.destroy()
             return
@@ -2309,12 +2356,13 @@ class DupFinderApp:
             pct = p.done / p.total * 100
             extra = f" · {p.message}" if p.message else ""
             label = self._task_label
+            action = self._delete_action
             if p.phase == "verify":
-                label = "삭제 전 검증"
+                label = f"{action} 전 검증"
             elif p.phase == "delete":
-                label = "파일 삭제"
+                label = f"파일 {action}"
             elif p.phase == "verify_delete":
-                label = "검증 후 삭제"
+                label = f"검증 후 {action}"
             self._set_progress_value(pct)
             self._set_loading_progress(pct)
             self.status_var.set(
@@ -2388,17 +2436,32 @@ class DupFinderApp:
             self._page += step
             self._show_plan()
 
-    def _resume(self):
-        job = state.pending()
+    def _tick_metrics(self, start):
+        if self._busy and self._task_start == start:
+            self._metrics_live.set(monitoring.sample())
+            self.root.after(1000, self._tick_metrics, start)
+
+    def set_exclusions(self, paths):
+        self.exclusions = list(paths)
+        self._buttons["exclude_dirs"].configure(text=f"제외 폴더 ({len(paths)})")
+
+    def _resume(self, job=None):
+        job = job or state.pending()
         if not job:
             messagebox.showinfo("이어하기", "중단된 검사가 없습니다.", parent=self.root)
             return
         try:
-            if state.root_ids(job["roots"]) != job["identities"]:
-                raise ValueError("장치 또는 폴더가 바뀌었습니다.")
+            job = features.recover(job)
         except (OSError, ValueError, KeyError) as exc:
             messagebox.showwarning("이어하기", f"기존 폴더를 확인하세요. {exc}", parent=self.root)
             return
+        # 이어하는 검사의 정밀 검사 여부는 그 검사에만 쓴다. 체크박스(=저장되는
+        # 사용자 설정)는 건드리지 않아, 예전 기록을 이어한 뒤에도 다음 검사들이
+        # 계속 캐시를 무시하는 일이 없게 한다.
+        self._resume_precise = job["precise"]
+        if job["precise"] and not self.precise.get():
+            self._log("[참고] 이어하는 검사는 정밀 검사로 진행합니다(이번 검사에만 적용).")
+        self.set_exclusions(job.get("excluded_dirs", []))
         self._resume_id = job.get("id")
         self._set_folder(job["roots"][0])
         self.compare_dirs = job["roots"][1:]
@@ -2411,6 +2474,7 @@ class DupFinderApp:
     def on_find(self) -> None:
         # 이어하기로 시작했으면 같은 ID를 써서 그 기록을 이어 쓰고 끝나면 지운다.
         resume_id, self._resume_id = self._resume_id, None
+        resume_precise, self._resume_precise = self._resume_precise, None
         root_dir = self._require_dir()
         if root_dir is None:
             return
@@ -2436,7 +2500,12 @@ class DupFinderApp:
 
         # tk 변수는 반드시 메인 스레드에서 읽어 값만 워커로 넘긴다.
         excluded = core.parse_excluded_exts(self.excluded_exts_var.get())
-        job = dict(roots=roots, combined=combined, protect=self._protect.get(),
+        if any(core.excluded_path(root, self.exclusions) for root in roots):
+            messagebox.showwarning("제외 폴더", "검사 대상이 제외 폴더에 포함되어 있습니다.",parent=self.root)
+            return
+        self.save_preferences()
+        precise = self.precise.get() if resume_precise is None else resume_precise
+        job = dict(precise=precise, excluded_dirs=list(self.exclusions), roots=roots, combined=combined, protect=self._protect.get(),
                    excluded=self.excluded_exts_var.get(),
                    id=resume_id or os.urandom(12).hex())
         try:
@@ -2509,7 +2578,9 @@ class DupFinderApp:
                               f"검사는 계속합니다: {exc}"))
             cache = state.Cache(roots)
             try:
-                options = dict(excluded_exts=excluded, cancel=cancel, report=report, cache=cache)
+                cache.precise = job["precise"]
+                monitoring.reset(roots, cache.devices)
+                options = dict(excluded_dirs=job["excluded_dirs"], excluded_exts=excluded, cancel=cancel, report=report, cache=cache)
                 result = (core.compare_folders(*roots, combined=combined, **options)
                           if compare else core.find_duplicates(root_dir, **options))
                 result.stats = (cache.hits, cache.writes,
@@ -2988,7 +3059,7 @@ class DupFinderApp:
     # ------------------------------------------------------------------
     # 삭제 (확인 -> 검증+삭제를 한 작업으로 실행)
     # ------------------------------------------------------------------
-    def on_delete(self) -> None:
+    def on_delete(self, quarantine=False) -> None:
         scope, query, minimum, by_size = self._filters
         if (self._scope.get() != scope or self._query.get().strip().casefold() != query
                 or (self._minimum.get().strip() or "0") != str(minimum // 1048576)
@@ -2999,10 +3070,11 @@ class DupFinderApp:
         targets = [it for it in chosen if not it.keep]
         if not targets:
             messagebox.showinfo(
-                "알림", "삭제할 파일이 없습니다.", parent=self.root)
+                "알림", "처리할 파일이 없습니다.", parent=self.root)
             return
         deep = True
-        method = "trash" if self.use_trash_var.get() else "permanent"
+        method = "quarantine" if quarantine else ("trash" if self.use_trash_var.get() else "permanent")
+        action = core.action_word(method)
         # 작업 중 화면 조작과 분리하기 위해 항목까지 복사해서 넘긴다.
         try:
             snapshot = [dataclasses.replace(it) for it in state.deletion_plan(chosen, self._guard)]
@@ -3026,7 +3098,11 @@ class DupFinderApp:
             onedrive_note = (
                 "※ OneDrive 폴더 안의 파일이 있습니다. 지우면 클라우드와 다른 "
                 "기기에서도 지워집니다.\n\n")
-        if method == "trash":
+        if quarantine:
+            title = "선택 사본 격리"
+            how = ("각 파일의 원래 폴더 아래 .dupfinder-quarantine으로 이동하고 경로를 기록합니다. "
+                   "디스크 공간은 늘어나지 않습니다. 계속할까요?")
+        elif method == "trash":
             how = ("지운 파일은 휴지통으로 갑니다. 휴지통이 없는 드라이브의 "
                    "파일은 건너뜁니다.\n\n계속하시겠습니까?")
             title = "삭제 확인 (휴지통)"
@@ -3034,22 +3110,22 @@ class DupFinderApp:
             how = "휴지통을 거치지 않는 완전 삭제입니다. 계속하시겠습니까?"
             title = "삭제 확인 (완전 삭제)"
         msg = (
-            f"삭제 대상: {len(targets):,}개 파일 "
+            f"처리 대상: {len(targets):,}개 파일 "
             f"(총 {core.human_size(total_size)}), "
             f"{groups:,}개 그룹\n\n"
             f"{hidden_note}{onedrive_note}"
-            "확인 후 '유지 파일'과 각 대상의 내용을 다시 검증한 뒤 삭제합니다.\n"
+            "확인 후 '유지 파일'과 각 대상의 내용을 다시 검증한 뒤 처리합니다.\n"
             "유지 파일이 사라졌거나 내용이 바뀐 그룹은 자동으로 보류됩니다.\n\n"
             f"{how}"
         )
         if not messagebox.askyesno(
                 title, msg, icon="warning", parent=self.root):
-            self._log("사용자가 삭제를 취소했습니다.")
+            self._log(f"사용자가 {action}를 취소했습니다.")
             return
 
         self._log(
-            f"삭제 시작: 대상 {len(targets):,}개 / {groups:,}개 그룹 "
-            f"({'휴지통' if method == 'trash' else '완전 삭제'}, "
+            f"처리 시작: 대상 {len(targets):,}개 / {groups:,}개 그룹 "
+            f"({core._METHOD_LABELS[method]}, "
             f"내용 해시 재검증 {'사용' if deep else '미사용'})")
         # 영구 삭제를 묻는 Windows 확인 창의 소유 창(앱 창 뒤에 숨지 않게)
         try:
@@ -3067,15 +3143,17 @@ class DupFinderApp:
             run.journal_path = journal.path
             return run
 
-        self._start_task("중복 파일 삭제", worker,
+        self._delete_action = action
+        self._start_task("사본 격리" if quarantine else "중복 파일 삭제", worker,
                          on_message=self._on_task_message,
                          on_done=self._after_delete_run)
 
     def _after_delete_run(self, run: core.DeleteRun) -> None:
         vr, dr = run.verify, run.delete
+        action = core.action_word(dr.method)
 
         self._log(
-            f"검증 결과: 삭제 가능 {len(vr.ok):,}개, 그룹 보류 {len(vr.blocked):,}개"
+            f"검증 결과: {action} 가능 {len(vr.ok):,}개, 그룹 보류 {len(vr.blocked):,}개"
             f"(대상 {vr.blocked_targets:,}개), 누락 {len(vr.missing):,}개, "
             f"변경 {len(vr.changed):,}개, 하드링크 {len(vr.links):,}개, "
             f"읽기 오류 {len(vr.errors):,}개")
@@ -3097,16 +3175,18 @@ class DupFinderApp:
                       f"{vr.size_only:,}개")
 
         if vr.cancelled:
-            self._log("검증이 취소되었습니다 - 아무것도 삭제하지 않았습니다.")
+            dr.cancelled = True
+        if vr.cancelled and not dr.attempted and not dr.journal_error:
+            self._log(f"검증이 취소되었습니다 - 아무것도 {action}하지 않았습니다.")
             self.status_var.set("검증 취소됨")
             return
 
-        if not vr.ok:
-            self._log("검증을 통과한 삭제 대상이 없습니다.")
-            self.status_var.set("삭제 보류 (검증 실패)")
+        if not vr.ok and not dr.cancelled and not dr.journal_error:
+            self._log(f"검증을 통과한 {action} 대상이 없습니다.")
+            self.status_var.set(f"{action} 보류 (검증 실패)")
             messagebox.showwarning(
-                "삭제 보류",
-                "검증을 통과한 파일이 없어 아무것도 삭제하지 않았습니다.\n"
+                f"{action} 보류",
+                f"검증을 통과한 파일이 없어 아무것도 {action}하지 않았습니다.\n"
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"
                 f"대상 누락 {len(vr.missing):,} / 변경 {len(vr.changed):,} / "
                 f"하드링크 {len(vr.links):,} / 오류 {len(vr.errors):,} / "
@@ -3114,9 +3194,9 @@ class DupFinderApp:
                 parent=self.root)
             return
 
-        if dr.cancelled and not dr.removed:
-            self._log("중지 요청으로 삭제를 시작하지 않았습니다.")
-            self.status_var.set("삭제 취소됨")
+        if dr.cancelled and not dr.attempted and not dr.journal_error:
+            self._log(f"중지 요청으로 {action}를 시작하지 않았습니다.")
+            self.status_var.set(f"{action} 취소됨")
             return
 
         removed = set(dr.removed)
@@ -3134,8 +3214,10 @@ class DupFinderApp:
             self._update_summary()
             self._results_title_var.set("정리 완료")
             self._results_subtitle_var.set(
-                "삭제한 파일과 남은 유지 파일을 정리했습니다.")
-            if dr.method == "trash":
+                f"{action}한 파일과 남은 유지 파일을 정리했습니다.")
+            if dr.method == "quarantine":
+                done_text = f"{dr.deleted}개 격리 · 이동 경로는 상세 로그의 기록 파일 참조"
+            elif dr.method == "trash":
                 done_text = (f"{dr.deleted:,}개 파일을 휴지통으로 보냈습니다 · "
                              "휴지통을 비우면 "
                              f"{core.human_size(freed)}가 확보됩니다")
@@ -3147,35 +3229,35 @@ class DupFinderApp:
             self._show_plan()
 
         self._log(
-            f"삭제 완료: 성공 {dr.deleted:,}개, 보류 {dr.skipped:,}개, "
+            f"{action} {'중지' if dr.cancelled or dr.journal_error else '완료'}: 성공 {dr.deleted:,}개, 보류 {dr.skipped:,}개, "
             f"실패 {dr.failed:,}개 (시도 {dr.attempted:,}개) "
             f"· 소요 {_fmt_seconds(dr.elapsed)}")
         if dr.cancelled:
-            self._log("중지 요청으로 일부만 삭제했습니다.")
+            self._log("중지 요청으로 처리를 멈췄습니다.")
         if dr.skips:
             self._log_failures(dr.skips, dr.skipped, "건너뜀")
         if dr.failures:
-            self._log_failures(dr.failures, dr.failed, "삭제 실패")
+            self._log_failures(dr.failures, dr.failed, f"{action} 실패")
         if run.journal_path:
-            self._log(f"삭제 기록: {run.journal_path}")
+            self._log(f"{action} 기록: {run.journal_path}")
         if dr.journal_error:
-            self._log(f"[중단] 삭제 기록을 남길 수 없어 남은 파일은 지우지 "
+            self._log(f"[중단] {action} 기록을 남길 수 없어 남은 파일은 처리하지 "
                       f"않았습니다: {dr.journal_error}")
             messagebox.showwarning(
-                "삭제 중단",
-                "삭제 기록 파일에 쓸 수 없어 중간에 멈췄습니다.\n"
+                f"{action} 중단",
+                f"{action} 기록 파일에 쓸 수 없어 중간에 멈췄습니다.\n"
                 "디스크 공간이나 백신 프로그램을 확인한 뒤 다시 시도하세요.\n\n"
                 f"{dr.journal_error}", parent=self.root)
 
         self.status_var.set(
-            f"{'삭제 중지됨' if dr.cancelled else '삭제 완료'}: "
+            f"{action} {'중지됨' if dr.cancelled or dr.journal_error else '완료'}: "
             f"성공 {dr.deleted:,}개, 보류 {dr.skipped:,}개, "
-            f"실패 {dr.failed:,}개")
+            f"실패 {dr.failed:,}개 · 처리 용량 {core.human_size(freed)}")
         self._refresh_action_buttons()
 
         if dr.failed or dr.skipped or vr.blocked:
             messagebox.showwarning(
-                "삭제 완료 (일부 보류/실패)",
+                f"{action} 결과 (일부 보류/실패)",
                 f"성공 {dr.deleted:,}개 / 보류 {dr.skipped:,}개 / "
                 f"실패 {dr.failed:,}개\n"
                 f"유지 파일 문제로 보류된 그룹: {len(vr.blocked):,}개\n"
@@ -3296,7 +3378,7 @@ class DupFinderApp:
 
         def worker(q, cancel):
             return core.find_empty_dirs(
-                root_dir, cancel=cancel,
+                root_dir, excluded_dirs=self.exclusions, cancel=cancel,
                 report=lambda p: q.put(("progress", p)))
 
         self._start_task("빈 폴더 검색", worker,
@@ -3346,7 +3428,7 @@ class DupFinderApp:
                   f"실패 {res.failed:,}개 (시도 {res.attempted:,}개) "
                   f"· 소요 {_fmt_seconds(res.elapsed)}")
         if res.cancelled:
-            self._log("중지 요청으로 일부만 삭제했습니다.")
+            self._log("중지 요청으로 처리를 멈췄습니다.")
         if res.failures:
             self._log_failures(res.failures, res.failed, "폴더 삭제")
         self.status_var.set(
